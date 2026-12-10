@@ -1,0 +1,156 @@
+# Unified Mail App Roadmap
+
+Dec 9, 2026 · @Avish
+
+## Decisions locked in
+
+The plan builds the sync engine first as a Rust command-line tool on your Mac, then moves it onto an Azure server, then adds the iOS app.
+
+| Area | Decision |
+| --- | --- |
+| Platform | iOS first; macOS later from the same SwiftUI code |
+| Sync engine | Rust library, proven through a CLI before any server or app exists |
+| Server | Rust, on an Azure for Students VM; SQLite with FTS5 search |
+| Stored mail | Headers and text bodies mirrored; attachments fetched on demand |
+| Account order | Yahoo and iCloud first, Gmail next, personal domain later |
+| Gmail | IMAP with OAuth: testing mode first, then published but unverified |
+| Push notifications | Not in v1 |
+| v1 scope | Account sidebar, per-account mail list, read, send from a chosen account, search |
+
+&#91;embedded content: roadmap · 6 phases, each ending in a gate\]
+
+Each phase ends in a gate you can test before starting the next; the Azure credit clock starts only at Phase 3.
+
+## Phase 0: Foundations (2 to 3 weeks)
+
+This phase gets Rust, the repo and a safe test mail server in place so Phase 1 never touches your real inbox.
+
+- Learn the Rust basics you need: ownership, error handling, async with Tokio.
+- Create a monorepo with separate crates for the sync core, the CLI and the server; the iOS app joins later.
+- Run a local Dovecot (or similar) mail server in Docker with fixture mail for testing.
+- Spend one day comparing IMAP crates against the local server; async-imap, mail-parser and lettre are candidates from memory, so check their maintenance first.
+- Use rusqlite for SQLite.
+
+**Exit gate:** the CLI connects to the local server and lists its folders.
+
+### Local check
+
+Run `python3 fixtures/imap_server.py` in one terminal. In another, run
+`cargo run -p mailman-cli -- list-imap-folders 1143`. The CLI logs into the
+loopback fixture over TCP and lists its four folders. The regular
+`list-folders fixtures/folders.txt` command reads the same data from disk.
+
+Use rusqlite for Phase 1. It fits the local SQLite database and lets the
+sync engine batch writes in transactions. Run database work off Tokio's
+async executor when it can block. FTS5 was verified with the local SQLite
+CLI and will also need verification with the Rust build.
+
+The loopback probe handles the fixture's limited IMAP commands. Comparison
+of IMAP crates against a full local server remains open. Use that comparison
+to choose the client for TLS and mailbox sync in Phase 1.
+
+## Phase 1: Sync core and CLI (6 to 8 weeks)
+
+This is the hardest phase: a correct, incremental sync of Yahoo and iCloud into a local SQLite database.
+
+- Connect to Yahoo and iCloud with app-specific passwords.
+- Track UIDs and UIDVALIDITY per folder, and handle a UIDVALIDITY change by resyncing that folder.
+- Initial sync newest first (headers and text bodies), then incremental sync.
+- Detect flags, deletions and moves made on other devices.
+- Schema: accounts, folders, messages, bodies, sync state, plus an FTS5 index.
+- CLI commands: add-account, sync, list, show.
+
+**Exit gate:** both accounts sync into SQLite, and a repeat sync with no changes finishes in seconds.
+
+## Phase 2: Send, search and Gmail (4 to 6 weeks)
+
+The CLI gains every v1 capability except the interface, and Gmail joins as the third account.
+
+- Send through SMTP with a chosen from-account; save a copy to Sent where the provider does not do it automatically.
+- Search from the CLI over the FTS5 index, per account.
+- Store each message body as both sanitised HTML and plain text.
+- Gmail: create the Google Cloud project, run the OAuth flow from the CLI, connect over IMAP with XOAUTH2, and store refresh tokens securely.
+
+**Exit gate:** you send from all three accounts, find old mail by search, and Gmail has synced for a week without manual re-authentication.
+
+## Phase 3: Server on Azure (4 to 6 weeks)
+
+The Azure student subscription starts here, since its credits expire 12 months after sign-up.
+
+- Wrap the sync core in a Rust web server (axum is the likely choice) with an API for accounts, folders, paged message lists, message bodies, search, send and a change feed.
+- Authenticate each device with a revocable token over HTTPS, with a Let's Encrypt certificate.
+- Run it with Docker Compose on a small VM, so moving hosts later is a copy and a redeploy.
+- Encrypt stored passwords and OAuth tokens, keep the key off the data disk, and lock the VM down (SSH keys only, firewall).
+- Take automatic snapshots plus an encrypted off-site backup, and restore one once to prove it works.
+- Measure memory against the VM's 1 GB limit.
+
+**Exit gate:** a command-line client on your phone's network reaches the API over HTTPS, lists mail, and the server survives a restart.
+
+## Phase 4: iOS app v1 (8 to 10 weeks)
+
+A SwiftUI app that is a thin client over the server API, covering exactly the v1 scope.
+
+- Sidebar to switch accounts; each account shows only its own mail.
+- Paged message list with pull-to-refresh, which asks the server to sync.
+- Message view that renders HTML in a web view with remote content blocked by default.
+- Compose screen with a from-account picker.
+- Search.
+- Device token stored in the Keychain.
+- Decide on the $99 a year Apple Developer account before this phase: from memory, free Apple ID builds expire after 7 days.
+
+**Exit gate:** every v1 feature works on your own iPhone against the Azure server.
+
+## Phase 5: Hardening and daily use (about 4 weeks)
+
+You run the app alongside Apple Mail first, then drop Apple Mail.
+
+- Fix what real use exposes: large messages, odd encodings, slow folders, error states.
+- Handle expired Gmail authorisation with a clear prompt in the app.
+- Add simple logging and an uptime check on the server.
+- Repeat the backup restore drill.
+- Around month 10 of the Azure year, decide whether to renew, move to a cheap VPS or move to a home server.
+
+**Exit gate:** two weeks as your only mail client with no fallback to Apple Mail.
+
+## Gmail auth path beyond test tokens
+
+Publishing the OAuth app to production ends the 7-day token expiry, and for a one-user app you can stay unverified. Google's own guidance calls that unverified published state strongly discouraged, so keep a fallback.
+
+1. **Phase 2, testing mode.** Create the Google Cloud project as External. Tokens issued in testing mode expire after seven days, so expect weekly re-authentication while developing ([Google: app audience](https://support.google.com/cloud/answer/15549945?hl=en)).
+2. **End of Phase 2, publish to production.** Refresh tokens then generally last until revoked or unused for a long stretch, typically around six months ([Google: setup guide](https://developers.google.com/health/setup)). Sync Gmail regularly so the token is never idle.
+3. **Accept the unverified warning.** Google shows a warning screen and caps an unverified app at 100 users over its lifetime. One user fits well inside that ([Google: production readiness](https://developers.google.com/identity/protocols/oauth2/production-readiness/overview)).
+4. **Why not full verification.** IMAP needs the broad `https://mail.google.com/` scope, which Google treats as restricted and which requires verification with a security assessment ([Google: verification FAQ](https://support.google.com/cloud/answer/13463817?hl=en-uk)). That route is built for distributed apps and is not realistic here.
+5. **Fallbacks if Google tightens the rules.** An app password for Gmail if your account still allows one (from memory, unverified), or the Gmail API. Check the Cloud Console for a personal-use option too: one forum reply mentions one, which I could not confirm.
+
+## Risks and open items
+
+| Risk | Effect | Mitigation |
+| --- | --- | --- |
+| Rust learning curve | Phase 1 runs long | Time-box Phase 0; use well-known crates; keep the first sync simple |
+| IMAP quirks per provider | Sync bugs and lost or duplicated mail | Local test server with fixtures, real accounts, raw session logs |
+| Gmail token policy changes | Gmail stops syncing | Fallback to an app password or the Gmail API |
+| Azure student offer changes or eligibility fails | Server loses its host | Docker Compose portability; decide the next host by month 10 |
+| 1 GB of RAM on the VM | Out-of-memory crashes | SQLite, bounded caches, measure in Phase 3 |
+| Credentials held on the server | A breach exposes every account | Encrypt at rest, key off disk, firewall, SSH keys only |
+| iOS builds expire without a paid account | App stops launching | Decide on the $99 a year account before Phase 4 |
+
+Open items to settle:
+
+- [ ] Weekly hours available, which sets the real dates
+- [ ] Whether Central India and a small VM size are allowed on your student subscription
+- [ ] Which host and address will carry your personal domain mail
+- [ ] Which IMAP crate to use, after testing against a full local server
+
+## v2 backlog
+
+Nothing here ships in v1, but the server API and database should leave room for it.
+
+- Unified inbox across accounts
+- Archive, delete, move and flag actions
+- Drafts and attachments management
+- Conversation threading
+- Rules, snooze and send later (these need the server running around the clock)
+- Custom views and local tags, synced through the server
+- Push notifications through APNs
+- Personal domain mail account
+- macOS app from the shared SwiftUI code
