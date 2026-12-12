@@ -45,9 +45,35 @@ sync engine batch writes in transactions. Run database work off Tokio's
 async executor when it can block. FTS5 was verified with the local SQLite
 CLI and will also need verification with the Rust build.
 
-The loopback probe handles the fixture's limited IMAP commands. Comparison
-of IMAP crates against a full local server remains open. Use that comparison
-to choose the client for TLS and mailbox sync in Phase 1.
+### Full-server compatibility check
+
+`async-imap` 0.12 is selected for Phase 1. Its Tokio transport fits the
+existing async CLI and exposes folder listings as a stream. The stable
+`imap` crate is a synchronous alternative. `mail-parser` handles message
+parsing and `lettre` handles sending, so neither replaces the IMAP client.
+
+With Docker running, start a disposable Dovecot container from the project
+root. The host port is bound to loopback and the password is for this test
+only.
+
+```sh
+docker run --rm --name mailman-imap-check \
+  -p 127.0.0.1:1144:31143 \
+  -e USER_PASSWORD='{PLAIN}mailman-local-test' \
+  -v "$PWD/fixtures/dovecot-local.conf:/etc/dovecot/conf.d/99-mailman-local.conf:ro" \
+  dovecot/dovecot:latest
+```
+
+In another terminal, run the standalone Rust client. It must log in and
+print `INBOX` before we adopt the crate for Phase 1.
+
+```sh
+cargo run --manifest-path fixtures/imap-check/Cargo.toml
+```
+
+**Phase 0 complete.** The Python fixture check passed, and the standalone
+Rust client logged into local Dovecot and listed Drafts, Junk, Sent, Trash,
+and INBOX.
 
 ## Phase 1: Sync core and CLI (6 to 8 weeks)
 
@@ -139,7 +165,7 @@ Open items to settle:
 - [ ] Weekly hours available, which sets the real dates
 - [ ] Whether Central India and a small VM size are allowed on your student subscription
 - [ ] Which host and address will carry your personal domain mail
-- [ ] Which IMAP crate to use, after testing against a full local server
+- [x] Select the IMAP crate after local testing (`async-imap` 0.12)
 
 ## v2 backlog
 
