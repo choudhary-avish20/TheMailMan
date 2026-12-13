@@ -29,7 +29,7 @@ This phase gets Rust, the repo and a safe test mail server in place so Phase 1 n
 - Create a monorepo with separate crates for the sync core, the CLI and the server; the iOS app joins later.
 - Run a local Dovecot (or similar) mail server in Docker with fixture mail for testing.
 - Spend one day comparing IMAP crates against the local server; async-imap, mail-parser and lettre are candidates from memory, so check their maintenance first.
-- Use rusqlite for SQLite.
+- Use SQLite for local storage.
 
 **Exit gate:** the CLI connects to the local server and lists its folders.
 
@@ -40,10 +40,10 @@ Run `python3 fixtures/imap_server.py` in one terminal. In another, run
 loopback fixture over TCP and lists its four folders. The regular
 `list-folders fixtures/folders.txt` command reads the same data from disk.
 
-Use rusqlite for Phase 1. It fits the local SQLite database and lets the
-sync engine batch writes in transactions. Run database work off Tokio's
-async executor when it can block. FTS5 was verified with the local SQLite
-CLI and will also need verification with the Rust build.
+Rust links to the system SQLite library for the local Phase 1 milestone.
+The sync engine batches writes in a transaction and does database work off
+Tokio's async executor. FTS5 was verified with the local SQLite CLI and
+will also need verification with the Rust build when search is added.
 
 ### Full-server compatibility check
 
@@ -95,13 +95,14 @@ a fresh container for a reproducible message count. In a second terminal
 at the project root, seed its inbox once:
 
 ```sh
-python3 - <<'PYTHON'
+python3 - 1 2 <<'PYTHON'
+import sys
 from email.message import EmailMessage
 from imaplib import IMAP4
 
 with IMAP4("127.0.0.1", 1144) as imap:
     imap.login("fixture", "mailman-local-test")
-    for n in (1, 2):
+    for n in sys.argv[1:]:
         message = EmailMessage()
         message["From"] = "fixture@example.com"
         message["To"] = "fixture@example.com"
@@ -123,12 +124,23 @@ sqlite3 "$db" 'SELECT uid_validity, uid, subject, body FROM local_inbox_messages
 ```
 
 The first run should report `2 stored, 2 new` and the second
-`2 stored, 0 new`. The query should show two subjects and their bodies.
-The CLI uses a read-only IMAP session and replaces the local snapshot in
-one SQLite transaction after the fetch succeeds. For this milestone only,
-it fetches entire messages from the disposable inbox on every run and
-uses Python's standard library for MIME decoding and SQLite. Incremental
-fetches, native Rust storage, and real accounts are later Phase 1 work.
+`2 stored, 0 new`. The `Message bodies fetched` line should report 2 and
+then 0. The SQL query should show two subjects and their bodies.
+
+To verify a new arrival, rerun the seeding block with
+`python3 - 3 <<'PYTHON'` as its first line. Keep the same database and run
+sync twice. Expect 3 stored with 1 body fetched, then 3 stored with 0 bodies
+fetched.
+
+The CLI uses a read-only IMAP session. It lists UIDs on each run, downloads
+only messages missing from the current UIDVALIDITY, and removes rows for
+UIDs absent from the server. If UIDVALIDITY changes, it fetches the full
+inbox before replacing the previous generation in one SQLite transaction.
+Rust reads and writes SQLite directly, including databases created by the
+previous importer. The system SQLite development library is required at
+build time and is available in the macOS SDK. Python's standard library
+still decodes MIME for newly fetched messages. Flag changes and real
+accounts are still open.
 
 ## Phase 2: Send, search and Gmail (4 to 6 weeks)
 

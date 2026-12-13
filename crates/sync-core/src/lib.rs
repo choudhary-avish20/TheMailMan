@@ -1,3 +1,6 @@
+mod local_store;
+mod sqlite;
+
 pub mod fixture_imap;
 pub mod local_sync;
 
