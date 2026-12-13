@@ -56,14 +56,24 @@ impl Connection {
     }
 
     pub(crate) fn integers(&self, sql: &str) -> io::Result<Vec<i64>> {
+        self.rows(sql)?
+            .into_iter()
+            .map(|row| match row.as_slice() {
+                [value] => value.parse::<i64>().map_err(io::Error::other),
+                _ => Err(io::Error::other("Expected one SQLite integer column")),
+            })
+            .collect()
+    }
+
+    pub(crate) fn rows(&self, sql: &str) -> io::Result<Vec<Vec<String>>> {
         let sql = CString::new(sql)?;
         let mut rows = Vec::new();
-        // SQLite calls collect_integer synchronously with this exclusive context.
+        // SQLite calls collect_row synchronously with this exclusive context.
         self.check(unsafe {
             sqlite3_exec(
                 self.0.as_ptr(),
                 sql.as_ptr(),
-                Some(collect_integer),
+                Some(collect_row),
                 ptr::from_mut(&mut rows).cast(),
                 ptr::null_mut(),
             )
@@ -91,27 +101,26 @@ impl Drop for Connection {
     }
 }
 
-unsafe extern "C" fn collect_integer(
+unsafe extern "C" fn collect_row(
     context: *mut c_void,
     columns: c_int,
     values: *mut *mut c_char,
     _names: *mut *mut c_char,
 ) -> c_int {
-    if columns != 1 {
-        return 1;
+    // SQLite supplies one pointer per column for this call.
+    let values = unsafe { std::slice::from_raw_parts(values, columns as usize) };
+    let mut row = Vec::with_capacity(values.len());
+    for &value in values {
+        if value.is_null() {
+            return 1;
+        }
+        row.push(
+            unsafe { CStr::from_ptr(value) }
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
-    // SQLite supplies one pointer per column, with null denoting SQL NULL.
-    let value = unsafe { *values };
-    if value.is_null() {
-        return 1;
-    }
-    let Ok(value) = unsafe { CStr::from_ptr(value) }
-        .to_string_lossy()
-        .parse::<i64>()
-    else {
-        return 1;
-    };
-    // The caller passed its Vec<i64> as the callback context.
-    unsafe { &mut *context.cast::<Vec<i64>>() }.push(value);
+    // The caller passed its row vector as the callback context.
+    unsafe { &mut *context.cast::<Vec<Vec<String>>>() }.push(row);
     0
 }

@@ -139,8 +139,26 @@ inbox before replacing the previous generation in one SQLite transaction.
 Rust reads and writes SQLite directly, including databases created by the
 previous importer. The system SQLite development library is required at
 build time and is available in the macOS SDK. Python's standard library
-still decodes MIME for newly fetched messages. Flag changes and real
-accounts are still open.
+still decodes MIME for newly fetched messages.
+
+The same sync mirrors persistent IMAP flags, including read (`\Seen`),
+starred (`\Flagged`), and server keywords. It fetches flag metadata for
+existing messages without downloading their bodies. You can inspect those
+flags with `SELECT uid, subject, flags FROM local_inbox_messages;`.
+The CLI now mirrors every selectable folder on the disposable server.
+SQLite keys messages by folder, UIDVALIDITY, and UID. The source and
+destination of a move are reconciled in the same database transaction.
+A moved message is fetched under its destination UID on the next sync.
+
+```sh
+sqlite3 "$db" 'SELECT name, uid_validity FROM local_folders ORDER BY name;'
+sqlite3 "$db" 'SELECT folder, uid, subject, flags FROM local_messages ORDER BY folder, uid DESC;'
+```
+
+Existing inbox databases migrate automatically. The
+`local_inbox_messages` query still works as an inbox-only view. Real
+account connections and the CLI commands for browsing stored mail are
+still open.
 
 ## Phase 2: Send, search and Gmail (4 to 6 weeks)
 

@@ -1,4 +1,6 @@
-mod local_store;
+mod account;
+
+pub mod local_store;
 mod sqlite;
 
 pub mod fixture_imap;

@@ -19,7 +19,7 @@ async fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Err(CliError::Sync(error)) => {
-            eprintln!("Could not sync local INBOX: {error}");
+            eprintln!("Could not sync local mailbox: {error}");
             ExitCode::FAILURE
         }
         Err(CliError::Imap(error)) => {
@@ -40,7 +40,7 @@ async fn run() -> Result<(), CliError> {
     };
 
     if command == "sync" {
-        return mailman_core::local_sync::sync_inbox(PathBuf::from(path))
+        return mailman_core::local_sync::sync_mailbox(PathBuf::from(path))
             .await
             .map_err(CliError::Sync);
     }

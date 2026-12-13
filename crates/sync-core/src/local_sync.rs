@@ -1,6 +1,7 @@
-//! Incrementally mirror the disposable Dovecot INBOX.
+//! Incrementally mirror the disposable Dovecot mailboxes.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     io::{self, Write},
     net::Ipv4Addr,
@@ -9,69 +10,163 @@ use std::{
     time::Duration,
 };
 
+use async_imap::{
+    Session,
+    types::{Flag, NameAttribute},
+};
 use futures_util::TryStreamExt;
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    time::timeout,
+};
 
-use crate::local_store::{self, Message};
+use crate::{
+    account::{TlsProcess, prompt_password, provider_host},
+    local_store::{self, FolderSnapshot, Message},
+};
 
 type SyncError = Box<dyn Error + Send + Sync>;
 
-struct InboxSnapshot {
-    uid_validity: u32,
-    revision: i64,
-    active_uids: Vec<u32>,
-    messages: Vec<(u32, Vec<u8>)>,
-}
+type RawFolder = FolderSnapshot<Vec<(u32, Vec<u8>)>>;
 
-pub async fn sync_inbox(database: PathBuf) -> Result<(), SyncError> {
-    let snapshot = timeout(Duration::from_secs(30), fetch_inbox(database.clone())).await??;
+pub async fn sync_mailbox(database: PathBuf) -> Result<(), SyncError> {
+    let path = database.clone();
+    let (revision, account) =
+        tokio::task::spawn_blocking(move || local_store::open_mailbox(&path)).await??;
+    let raw_folders = if account.provider == "fixture" {
+        timeout(Duration::from_secs(30), async {
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, 1144)).await?;
+            fetch_mailbox(
+                stream,
+                database.clone(),
+                &account.username,
+                "mailman-local-test",
+            )
+            .await
+        })
+        .await??
+    } else {
+        let host = provider_host(&account.provider)
+            .ok_or_else(|| io::Error::other("Unsupported account provider"))?;
+        let password = tokio::task::spawn_blocking(prompt_password).await??;
+        let (_tls, stream) = TlsProcess::connect(host, 993)?;
+        timeout(
+            Duration::from_secs(900),
+            fetch_mailbox(stream, database.clone(), &account.username, &password),
+        )
+        .await??
+    };
     tokio::task::spawn_blocking(move || {
-        let messages = decode_messages(snapshot.messages)?;
-        local_store::store_inbox(
-            &database,
-            snapshot.uid_validity,
-            snapshot.revision,
-            &snapshot.active_uids,
-            &messages,
-        )?;
-        println!(
-            "INBOX: {} stored, {} new",
-            snapshot.active_uids.len(),
-            messages.len()
-        );
-        println!("Message bodies fetched: {}", messages.len());
+        let mut folders = Vec::with_capacity(raw_folders.len());
+        for folder in raw_folders {
+            folders.push(FolderSnapshot {
+                name: folder.name,
+                uid_validity: folder.uid_validity,
+                flags_by_uid: folder.flags_by_uid,
+                messages: decode_messages(folder.messages)?,
+            });
+        }
+        local_store::store_mailbox(&database, revision, &folders)?;
+        let mut fetched = 0;
+        for folder in folders {
+            println!(
+                "{}: {} stored, {} new",
+                folder.name,
+                folder.flags_by_uid.len(),
+                folder.messages.len()
+            );
+            fetched += folder.messages.len();
+        }
+        println!("Message bodies fetched: {fetched}");
         Ok(())
     })
     .await?
 }
 
-async fn fetch_inbox(database: PathBuf) -> Result<InboxSnapshot, SyncError> {
-    let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, 1144)).await?;
+async fn fetch_mailbox<T>(
+    stream: T,
+    database: PathBuf,
+    username: &str,
+    password: &str,
+) -> Result<Vec<RawFolder>, SyncError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
     let mut client = async_imap::Client::new(stream);
     client
         .read_response()
         .await?
-        .ok_or_else(|| io::Error::other("No greeting from local Dovecot"))?;
-    let mut session = client
-        .login("fixture", "mailman-local-test")
-        .await
-        .map_err(|(error, _)| error)?;
+        .ok_or_else(|| io::Error::other("No greeting from the IMAP server"))?;
+    let mut session = client.login(username, password).await.map_err(|_| {
+        io::Error::other("IMAP login failed. Check the username and app-specific password.")
+    })?;
 
-    let mailbox = session.examine("INBOX").await?;
+    let mut names = BTreeSet::new();
+    {
+        let mut folders = std::pin::pin!(session.list(Some(""), Some("*")).await?);
+        while let Some(folder) = folders.try_next().await? {
+            if !folder.attributes().contains(&NameAttribute::NoSelect) {
+                let name = folder.name();
+                names.insert(if name.eq_ignore_ascii_case("INBOX") {
+                    "INBOX".to_owned()
+                } else {
+                    name.to_owned()
+                });
+            }
+        }
+    }
+    if !names.contains("INBOX") {
+        return Err(io::Error::other("The server did not list a selectable INBOX").into());
+    }
+    let mut folders = Vec::with_capacity(names.len());
+    for name in names {
+        folders.push(fetch_folder(&mut session, database.clone(), name).await?);
+    }
+    session.logout().await?;
+    Ok(folders)
+}
+
+async fn fetch_folder<T>(
+    session: &mut Session<T>,
+    database: PathBuf,
+    name: String,
+) -> Result<RawFolder, SyncError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let mailbox = session.examine(&name).await?;
     let uid_validity = mailbox
         .uid_validity
         .filter(|value| *value != 0)
-        .ok_or_else(|| io::Error::other("INBOX did not report a valid UIDVALIDITY"))?;
+        .ok_or_else(|| io::Error::other(format!("{name} did not report a valid UIDVALIDITY")))?;
 
-    let (revision, stored_uids) =
-        tokio::task::spawn_blocking(move || local_store::read_inbox(&database, uid_validity))
-            .await??;
-    let mut uids: Vec<_> = session.uid_search("ALL").await?.into_iter().collect();
-    uids.sort_unstable_by(|left, right| right.cmp(left));
+    let folder = name.clone();
+    let stored_uids = tokio::task::spawn_blocking(move || {
+        local_store::stored_uids(&database, &folder, uid_validity)
+    })
+    .await??;
+    let uids = session.uid_search("ALL").await?;
+    let mut flags_by_uid = BTreeMap::new();
+    if !uids.is_empty() {
+        let mut fetches = std::pin::pin!(session.uid_fetch("1:*", "(UID FLAGS)").await?);
+        while let Some(fetch) = fetches.try_next().await? {
+            if let Some(uid) = fetch.uid.filter(|uid| uids.contains(uid)) {
+                flags_by_uid.insert(uid, persistent_flags(fetch.flags()));
+            }
+        }
+        if flags_by_uid.len() != uids.len() {
+            return Err(io::Error::other(format!(
+                "{name} changed while fetching flags. Run sync again."
+            ))
+            .into());
+        }
+    }
 
     let mut messages = Vec::new();
-    for uid in uids
-        .iter()
+    for uid in flags_by_uid
+        .keys()
+        .rev()
         .copied()
         .filter(|uid| !stored_uids.contains(uid))
     {
@@ -88,19 +183,34 @@ async fn fetch_inbox(database: PathBuf) -> Result<InboxSnapshot, SyncError> {
         }
         let message = message.ok_or_else(|| {
             io::Error::other(format!(
-                "Message {uid} disappeared during sync. Run sync again."
+                "Message {uid} in {name} disappeared during sync. Run sync again."
             ))
         })?;
         messages.push((uid, message));
     }
-    session.logout().await?;
-
-    Ok(InboxSnapshot {
+    Ok(FolderSnapshot {
+        name,
         uid_validity,
-        revision,
-        active_uids: uids,
+        flags_by_uid,
         messages,
     })
+}
+
+fn persistent_flags<'a>(flags: impl Iterator<Item = Flag<'a>>) -> String {
+    let mut flags: Vec<_> = flags
+        .filter_map(|flag| match flag {
+            Flag::Seen => Some("\\Seen".to_owned()),
+            Flag::Answered => Some("\\Answered".to_owned()),
+            Flag::Flagged => Some("\\Flagged".to_owned()),
+            Flag::Deleted => Some("\\Deleted".to_owned()),
+            Flag::Draft => Some("\\Draft".to_owned()),
+            Flag::Recent | Flag::MayCreate => None,
+            Flag::Custom(name) => Some(name.into_owned()),
+        })
+        .collect();
+    flags.sort_unstable();
+    flags.dedup();
+    flags.join(" ")
 }
 
 fn decode_messages(raw_messages: Vec<(u32, Vec<u8>)>) -> Result<Vec<Message>, SyncError> {
@@ -147,15 +257,7 @@ fn decode_row(line: &str) -> Result<Message, SyncError> {
     };
     let mut fields = [String::new(), String::new(), String::new(), String::new()];
     for (field, hex) in fields.iter_mut().zip([subject, sender, sent_date, body]) {
-        let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
-        if !remainder.is_empty() {
-            return Err(io::Error::other("Incomplete MIME decoder field").into());
-        }
-        let mut bytes = Vec::with_capacity(pairs.len());
-        for pair in pairs {
-            bytes.push(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?);
-        }
-        *field = String::from_utf8(bytes)?;
+        *field = local_store::decode_hex(hex)?;
     }
     Ok(Message {
         uid: uid.parse()?,
@@ -170,49 +272,78 @@ mod tests {
     use std::{collections::HashSet, fs, time::SystemTime};
 
     #[test]
-    fn native_sqlite_keeps_existing_rows_and_applies_incremental_changes() -> Result<(), SyncError>
-    {
+    fn folder_sync_migrates_inbox_and_saves_folder_changes_atomically() -> Result<(), SyncError> {
         let unique = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_nanos();
         let dir =
-            std::env::temp_dir().join(format!("mailman-sqlite-{}-{unique}", std::process::id()));
+            std::env::temp_dir().join(format!("mailman-folder-{}-{unique}", std::process::id()));
         fs::create_dir(&dir)?;
-        let path = dir.join("inbox.sqlite3");
+        let path = dir.join("mail.sqlite3");
 
         let result = (|| -> Result<(), SyncError> {
-            let (revision, uids) = local_store::read_inbox(&path, 42)?;
-            assert_eq!((revision, uids), (0, HashSet::new()));
-
-            let first = decode_messages(vec![(
-                1,
-                b"Subject: It's a fixture\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf=C3=A9=00\r\n".to_vec(),
-            )])?;
-            local_store::store_inbox(&path, 42, 0, &[1], &first)?;
-
-            // Databases from before revision tracking have message rows but no state table.
             let db = Connection::open(&path)?;
-            db.execute("DROP TABLE local_inbox_state")?;
-            assert_eq!(local_store::read_inbox(&path, 42)?, (0, HashSet::from([1])));
-
-            let second = decode_messages(vec![(
-                2,
-                b"Subject: A second fixture\r\n\r\nHello".to_vec(),
-            )])?;
-            local_store::store_inbox(&path, 42, 0, &[1, 2], &second)?;
-            assert_eq!(db.integers("SELECT COUNT(*) FROM local_inbox_messages WHERE uid = 1 AND hex(body) = '436166C3A9000D0A'")?, vec![1]);
-            assert!(local_store::store_inbox(&path, 42, 0, &[2], &[]).is_err());
-            assert!(local_store::store_inbox(&path, 43, 1, &[1, 2], &second).is_err());
+            db.execute(
+                "CREATE TABLE local_inbox_messages (
+                    uid_validity INTEGER, uid INTEGER, subject TEXT, sender TEXT, sent_date TEXT, body TEXT,
+                    PRIMARY KEY (uid_validity, uid)
+                 );
+                 INSERT INTO local_inbox_messages VALUES (42, 1, 'Legacy', '', '', 'Original body')",
+            )?;
+            assert_eq!(local_store::open_mailbox(&path)?.0, 0);
             assert_eq!(
-                local_store::read_inbox(&path, 42)?,
-                (1, HashSet::from([1, 2]))
+                local_store::stored_uids(&path, "INBOX", 42)?,
+                HashSet::from([1])
+            );
+            assert!(local_store::stored_uids(&path, "Archive", 42)?.is_empty());
+
+            let inbox = FolderSnapshot {
+                name: "INBOX".into(),
+                uid_validity: 42,
+                flags_by_uid: BTreeMap::new(),
+                messages: Vec::new(),
+            };
+            let archive = FolderSnapshot {
+                name: "Archive".into(),
+                uid_validity: 42,
+                flags_by_uid: BTreeMap::from([(1, "\\Seen".into())]),
+                messages: Vec::new(),
+            };
+
+            assert!(local_store::store_mailbox(&path, 0, &[inbox, archive]).is_err());
+            assert_eq!(
+                db.integers("SELECT COUNT(*) FROM local_inbox_messages")?,
+                vec![1]
             );
 
-            local_store::store_inbox(&path, 42, 1, &[2], &[])?;
-            assert_eq!(local_store::read_inbox(&path, 42)?, (2, HashSet::from([2])));
-            local_store::store_inbox(&path, 43, 2, &[1], &first)?;
-            assert_eq!(local_store::read_inbox(&path, 42)?, (3, HashSet::new()));
-            assert_eq!(local_store::read_inbox(&path, 43)?, (3, HashSet::from([1])));
+            let inbox = FolderSnapshot {
+                name: "INBOX".into(),
+                uid_validity: 42,
+                flags_by_uid: BTreeMap::new(),
+                messages: Vec::new(),
+            };
+            let archive = FolderSnapshot {
+                name: "Archive".into(),
+                uid_validity: 42,
+                flags_by_uid: BTreeMap::from([(1, "\\Seen".into())]),
+                messages: decode_messages(vec![(
+                    1,
+                    b"Subject: Legacy\r\n\r\nOriginal body".to_vec(),
+                )])?,
+            };
+            local_store::store_mailbox(&path, 0, &[inbox, archive])?;
+            assert_eq!(
+                db.integers("SELECT COUNT(*) FROM local_inbox_messages")?,
+                vec![0]
+            );
+            assert_eq!(db.integers("SELECT COUNT(*) FROM local_messages WHERE folder = 'Archive' AND uid = 1 AND subject = 'Legacy' AND body = 'Original body' AND flags = '\\Seen'")?, vec![1]);
+            assert_eq!(db.integers("SELECT COUNT(*) FROM local_folders")?, vec![2]);
+            assert_eq!(
+                db.integers(
+                    "SELECT COUNT(*) FROM local_search WHERE local_search MATCH 'Original'"
+                )?,
+                vec![1]
+            );
             Ok(())
         })();
 
