@@ -1,4 +1,5 @@
 pub mod fixture_imap;
+pub mod local_sync;
 
 /// Returns a borrowed folder name for each nonempty line in the fixture.
 pub fn parse_folders(fixture: &str) -> Vec<&str> {

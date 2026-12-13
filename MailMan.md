@@ -88,6 +88,48 @@ This is the hardest phase: a correct, incremental sync of Yahoo and iCloud into 
 
 **Exit gate:** both accounts sync into SQLite, and a repeat sync with no changes finishes in seconds.
 
+### First milestone: local inbox to SQLite
+
+Start the disposable Dovecot container using the Phase 0 command above. Use
+a fresh container for a reproducible message count. In a second terminal
+at the project root, seed its inbox once:
+
+```sh
+python3 - <<'PYTHON'
+from email.message import EmailMessage
+from imaplib import IMAP4
+
+with IMAP4("127.0.0.1", 1144) as imap:
+    imap.login("fixture", "mailman-local-test")
+    for n in (1, 2):
+        message = EmailMessage()
+        message["From"] = "fixture@example.com"
+        message["To"] = "fixture@example.com"
+        message["Subject"] = f"MailMan fixture {n}"
+        message.set_content(f"Test message {n}.")
+        status, response = imap.append("INBOX", None, None, message.as_bytes())
+        if status != "OK":
+            raise RuntimeError(response)
+PYTHON
+```
+
+Pick a fresh database and run the same command twice:
+
+```sh
+db="$(mktemp -d)/mailman.sqlite3"
+cargo run --locked -p mailman-cli -- sync "$db"
+cargo run --locked -p mailman-cli -- sync "$db"
+sqlite3 "$db" 'SELECT uid_validity, uid, subject, body FROM local_inbox_messages ORDER BY uid DESC;'
+```
+
+The first run should report `2 stored, 2 new` and the second
+`2 stored, 0 new`. The query should show two subjects and their bodies.
+The CLI uses a read-only IMAP session and replaces the local snapshot in
+one SQLite transaction after the fetch succeeds. For this milestone only,
+it fetches entire messages from the disposable inbox on every run and
+uses Python's standard library for MIME decoding and SQLite. Incremental
+fetches, native Rust storage, and real accounts are later Phase 1 work.
+
 ## Phase 2: Send, search and Gmail (4 to 6 weeks)
 
 The CLI gains every v1 capability except the interface, and Gmail joins as the third account.

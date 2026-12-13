@@ -3,6 +3,7 @@ use std::{env, io, path::PathBuf, process::ExitCode};
 #[derive(Debug)]
 enum CliError {
     Usage,
+    Sync(Box<dyn std::error::Error + Send + Sync>),
     Imap(io::Error),
     ReadFixture { path: PathBuf, source: io::Error },
 }
@@ -14,7 +15,12 @@ async fn main() -> ExitCode {
         Err(CliError::Usage) => {
             eprintln!("Usage: mailman-cli list-folders <fixture-path>");
             eprintln!("       mailman-cli list-imap-folders <fixture-port>");
+            eprintln!("       mailman-cli sync <database-path>");
             ExitCode::from(2)
+        }
+        Err(CliError::Sync(error)) => {
+            eprintln!("Could not sync local INBOX: {error}");
+            ExitCode::FAILURE
         }
         Err(CliError::Imap(error)) => {
             eprintln!("Could not list IMAP fixture folders: {error}");
@@ -32,6 +38,12 @@ async fn run() -> Result<(), CliError> {
     let (Some(command), Some(path), None) = (args.next(), args.next(), args.next()) else {
         return Err(CliError::Usage);
     };
+
+    if command == "sync" {
+        return mailman_core::local_sync::sync_inbox(PathBuf::from(path))
+            .await
+            .map_err(CliError::Sync);
+    }
 
     if command == "list-imap-folders" {
         let port = path
