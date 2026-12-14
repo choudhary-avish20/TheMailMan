@@ -1,8 +1,11 @@
-use std::{env, io, path::PathBuf, process::ExitCode};
+use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
+
+use mailman_core::local_store;
 
 #[derive(Debug)]
 enum CliError {
     Usage,
+    Database(io::Error),
     Sync(Box<dyn std::error::Error + Send + Sync>),
     Imap(io::Error),
     ReadFixture { path: PathBuf, source: io::Error },
@@ -15,11 +18,19 @@ async fn main() -> ExitCode {
         Err(CliError::Usage) => {
             eprintln!("Usage: mailman-cli list-folders <fixture-path>");
             eprintln!("       mailman-cli list-imap-folders <fixture-port>");
+            eprintln!("       mailman-cli add-account <database-path> <yahoo|icloud> <username>");
             eprintln!("       mailman-cli sync <database-path>");
+            eprintln!("       mailman-cli list <database-path> [folder]");
+            eprintln!("       mailman-cli search <database-path> <terms...>");
+            eprintln!("       mailman-cli show <database-path> <folder> <uid>");
             ExitCode::from(2)
         }
+        Err(CliError::Database(error)) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
         Err(CliError::Sync(error)) => {
-            eprintln!("Could not sync local mailbox: {error}");
+            eprintln!("Could not sync mailbox: {error}");
             ExitCode::FAILURE
         }
         Err(CliError::Imap(error)) => {
@@ -35,14 +46,21 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), CliError> {
     let mut args = env::args_os().skip(1);
-    let (Some(command), Some(path), None) = (args.next(), args.next(), args.next()) else {
-        return Err(CliError::Usage);
-    };
+    let command = args.next().ok_or(CliError::Usage)?;
+    let path = args.next().ok_or(CliError::Usage)?;
+    let remaining: Vec<_> = args.collect();
 
-    if command == "sync" {
-        return mailman_core::local_sync::sync_mailbox(PathBuf::from(path))
-            .await
-            .map_err(CliError::Sync);
+    match command.to_str() {
+        Some("sync") if remaining.is_empty() => {
+            return mailman_core::local_sync::sync_mailbox(PathBuf::from(path))
+                .await
+                .map_err(CliError::Sync);
+        }
+        Some(command @ ("add-account" | "list" | "show" | "search")) => {
+            return browse_or_register(command, PathBuf::from(path), &remaining);
+        }
+        _ if !remaining.is_empty() => return Err(CliError::Usage),
+        _ => {}
     }
 
     if command == "list-imap-folders" {
@@ -78,4 +96,96 @@ async fn run() -> Result<(), CliError> {
         println!("{folder}");
     }
     Ok(())
+}
+
+fn browse_or_register(command: &str, path: PathBuf, args: &[OsString]) -> Result<(), CliError> {
+    match (command, args) {
+        ("add-account", [provider, username]) => {
+            local_store::add_account(&path, utf8(provider)?, utf8(username)?)
+                .map_err(CliError::Database)?;
+            println!("Account added. Run sync to sign in with an app-specific password.");
+        }
+        ("list", []) => {
+            for row in local_store::list_folders(&path).map_err(CliError::Database)? {
+                print_row(&row);
+            }
+        }
+        ("list", [folder]) => {
+            let rows =
+                local_store::list_messages(&path, utf8(folder)?).map_err(CliError::Database)?;
+            println!("UID\tDate\tFrom\tSubject\tFlags");
+            for row in rows {
+                print_row(&row);
+            }
+        }
+        ("search", [_, ..]) => {
+            let query = args
+                .iter()
+                .map(utf8)
+                .collect::<Result<Vec<_>, _>>()?
+                .join(" ");
+            if query.trim().is_empty() {
+                return Err(CliError::Usage);
+            }
+            let rows = local_store::search_messages(&path, &query).map_err(CliError::Database)?;
+            if rows.is_empty() {
+                println!("No matching messages.");
+                return Ok(());
+            }
+            println!("Folder\tUID\tDate\tFrom\tSubject\tFlags");
+            for row in rows {
+                print_row(&row);
+            }
+        }
+        ("show", [folder, uid]) => {
+            let uid = utf8(uid)?
+                .parse::<u32>()
+                .ok()
+                .filter(|uid| *uid != 0)
+                .ok_or(CliError::Usage)?;
+            let row =
+                local_store::show_message(&path, utf8(folder)?, uid).map_err(CliError::Database)?;
+            let [subject, sender, date, flags, body] = row.as_slice() else {
+                return Err(CliError::Database(io::Error::other(
+                    "Invalid stored message",
+                )));
+            };
+            for (label, value) in [
+                ("Subject", subject),
+                ("From", sender),
+                ("Date", date),
+                ("Flags", flags),
+            ] {
+                println!("{label}: {}", display_text(value, false));
+            }
+            println!("\n{}", display_text(body, true));
+        }
+        _ => return Err(CliError::Usage),
+    }
+    Ok(())
+}
+
+fn utf8(value: &OsString) -> Result<&str, CliError> {
+    value.to_str().ok_or(CliError::Usage)
+}
+
+fn print_row(row: &[String]) {
+    println!(
+        "{}",
+        row.iter()
+            .map(|value| display_text(value, false))
+            .collect::<Vec<_>>()
+            .join("\t")
+    );
+}
+
+fn display_text(text: &str, multiline: bool) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '\n' | '\t' if multiline => ch,
+            '\r' if multiline => ' ',
+            ch if ch.is_control() => ' ',
+            ch => ch,
+        })
+        .collect()
 }

@@ -1,2 +1,6 @@
 /target/
 /fixtures/imap-check/target/
+
+# Private project planning
+/MailMan.md
+/private-notes/

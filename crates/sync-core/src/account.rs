@@ -52,6 +52,9 @@ impl TlsProcess {
             .args([
                 "s_client",
                 "-quiet",
+                "-nocommands",
+                "-min_protocol",
+                "TLSv1.2",
                 "-verify_return_error",
                 "-verify_hostname",
                 host,

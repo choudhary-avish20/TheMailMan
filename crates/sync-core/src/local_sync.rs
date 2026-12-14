@@ -1,4 +1,4 @@
-//! Incrementally mirror the disposable Dovecot mailboxes.
+//! Incrementally mirror folders from an IMAP account.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -94,9 +94,8 @@ where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
     let mut client = async_imap::Client::new(stream);
-    client
-        .read_response()
-        .await?
+    timeout(Duration::from_secs(15), client.read_response())
+        .await??
         .ok_or_else(|| io::Error::other("No greeting from the IMAP server"))?;
     let mut session = client.login(username, password).await.map_err(|_| {
         io::Error::other("IMAP login failed. Check the username and app-specific password.")
@@ -338,12 +337,10 @@ mod tests {
             );
             assert_eq!(db.integers("SELECT COUNT(*) FROM local_messages WHERE folder = 'Archive' AND uid = 1 AND subject = 'Legacy' AND body = 'Original body' AND flags = '\\Seen'")?, vec![1]);
             assert_eq!(db.integers("SELECT COUNT(*) FROM local_folders")?, vec![2]);
-            assert_eq!(
-                db.integers(
-                    "SELECT COUNT(*) FROM local_search WHERE local_search MATCH 'Original'"
-                )?,
-                vec![1]
-            );
+            let hits = local_store::search_messages(&path, "legacy original")?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(&hits[0][..2], ["Archive", "1"]);
+            assert!(local_store::search_messages(&path, "legacy missing")?.is_empty());
             Ok(())
         })();
 
