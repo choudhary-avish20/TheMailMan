@@ -16,7 +16,7 @@ use crate::{
 
 pub(crate) struct Message {
     pub uid: u32,
-    pub fields: [String; 4],
+    pub fields: [String; 5],
 }
 
 pub(crate) struct FolderSnapshot<T> {
@@ -98,11 +98,17 @@ pub(crate) fn open_mailbox(path: &Path) -> io::Result<(i64, Account)> {
             "flags"
         };
         db.execute(&format!(
-            "INSERT INTO local_messages
+            "INSERT INTO local_messages (folder, uid_validity, uid, subject, sender, sent_date, body, flags)
              SELECT 'INBOX', uid_validity, uid, subject, sender, sent_date, body, {flags}
              FROM local_inbox_messages;
              DROP TABLE local_inbox_messages;"
         ))?;
+    }
+    if db
+        .integers("SELECT 1 FROM pragma_table_info('local_messages') WHERE name = 'body_html'")?
+        .is_empty()
+    {
+        db.execute("ALTER TABLE local_messages ADD COLUMN body_html TEXT")?;
     }
     db.execute(
         "CREATE VIEW IF NOT EXISTS local_inbox_messages AS
@@ -205,7 +211,7 @@ fn store_folder(db: &Connection, snapshot: &FolderSnapshot<Vec<Message>>) -> io:
     db.execute(&format!(
         "INSERT INTO local_folders VALUES ({folder}, {uid_validity})
          ON CONFLICT(name) DO UPDATE SET uid_validity = excluded.uid_validity;
-         DELETE FROM local_messages WHERE folder = {folder} AND uid_validity <> {uid_validity}"
+         DELETE FROM local_messages WHERE folder = {folder} AND (uid_validity <> {uid_validity} OR body_html IS NULL)"
     ))?;
     for uid in existing.difference(&active) {
         db.execute(&format!(
@@ -213,13 +219,13 @@ fn store_folder(db: &Connection, snapshot: &FolderSnapshot<Vec<Message>>) -> io:
         ))?;
     }
     for message in messages {
-        let [subject, sender, sent_date, body] =
+        let [subject, sender, sent_date, body, html] =
             message.fields.each_ref().map(|field| sqlite_text(field));
         let flags = sqlite_text(&flags_by_uid[&message.uid]);
         db.execute(&format!(
             "INSERT INTO local_messages
-                (folder, uid_validity, uid, subject, sender, sent_date, body, flags)
-             VALUES ({folder}, {uid_validity}, {}, {subject}, {sender}, {sent_date}, {body}, {flags})",
+                (folder, uid_validity, uid, subject, sender, sent_date, body, flags, body_html)
+             VALUES ({folder}, {uid_validity}, {}, {subject}, {sender}, {sent_date}, {body}, {flags}, {html})",
             message.uid,
         ))?;
     }
@@ -246,7 +252,7 @@ fn read_revision(db: &Connection) -> io::Result<i64> {
 
 fn read_uids(db: &Connection, folder: &str, uid_validity: u32) -> io::Result<HashSet<u32>> {
     db.integers(&format!(
-        "SELECT uid FROM local_messages WHERE folder = {folder} AND uid_validity = {uid_validity}"
+        "SELECT uid FROM local_messages WHERE folder = {folder} AND uid_validity = {uid_validity} AND body_html IS NOT NULL"
     ))?
     .into_iter()
     .map(|uid| u32::try_from(uid).map_err(io::Error::other))
@@ -337,6 +343,28 @@ pub fn search_messages(path: &Path, query: &str) -> io::Result<Vec<Vec<String>>>
          WHERE local_search MATCH {expression}
          ORDER BY local_search.rank, m.folder, m.uid DESC"
     ))
+}
+
+pub fn show_html(path: &Path, folder: &str, uid: u32) -> io::Result<String> {
+    let db = existing_database(path)?;
+    let folder = sqlite_text(folder);
+    if db
+        .integers("SELECT 1 FROM pragma_table_info('local_messages') WHERE name = 'body_html'")?
+        .is_empty()
+    {
+        return Err(io::Error::other("Run sync to populate HTML for older mail"));
+    }
+    let rows = db.rows(&format!(
+        "SELECT hex(body_html) FROM local_messages
+         WHERE folder = {folder} AND uid = {uid} AND body_html IS NOT NULL"
+    ))?;
+    let html = rows.first().and_then(|row| row.first()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "No cached HTML for this message. Check the UID and run sync.",
+        )
+    })?;
+    decode_hex(html)
 }
 
 pub fn show_message(path: &Path, folder: &str, uid: u32) -> io::Result<Vec<String>> {

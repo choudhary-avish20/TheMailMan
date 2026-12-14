@@ -22,7 +22,7 @@ async fn main() -> ExitCode {
             eprintln!("       mailman-cli sync <database-path>");
             eprintln!("       mailman-cli list <database-path> [folder]");
             eprintln!("       mailman-cli search <database-path> <terms...>");
-            eprintln!("       mailman-cli show <database-path> <folder> <uid>");
+            eprintln!("       mailman-cli show <database-path> <folder> <uid> [--html]");
             ExitCode::from(2)
         }
         Err(CliError::Database(error)) => {
@@ -137,12 +137,23 @@ fn browse_or_register(command: &str, path: PathBuf, args: &[OsString]) -> Result
                 print_row(&row);
             }
         }
-        ("show", [folder, uid]) => {
+        ("show", [folder, uid, options @ ..]) => {
+            let html = match options {
+                [] => false,
+                [flag] if flag == "--html" => true,
+                _ => return Err(CliError::Usage),
+            };
             let uid = utf8(uid)?
                 .parse::<u32>()
                 .ok()
                 .filter(|uid| *uid != 0)
                 .ok_or(CliError::Usage)?;
+            if html {
+                let fragment = local_store::show_html(&path, utf8(folder)?, uid)
+                    .map_err(CliError::Database)?;
+                println!("{}", display_text(&fragment, true));
+                return Ok(());
+            }
             let row =
                 local_store::show_message(&path, utf8(folder)?, uid).map_err(CliError::Database)?;
             let [subject, sender, date, flags, body] = row.as_slice() else {

@@ -243,21 +243,17 @@ fn decode_messages(raw_messages: Vec<(u32, Vec<u8>)>) -> Result<Vec<Message>, Sy
 }
 
 fn decode_row(line: &str) -> Result<Message, SyncError> {
-    let mut columns = line.split(':');
-    let (Some(uid), Some(subject), Some(sender), Some(sent_date), Some(body), None) = (
-        columns.next(),
-        columns.next(),
-        columns.next(),
-        columns.next(),
-        columns.next(),
-        columns.next(),
-    ) else {
+    let columns: Vec<_> = line.split(':').collect();
+    let [uid, subject, sender, sent_date, body, html] = columns.as_slice() else {
         return Err(io::Error::other("Malformed MIME decoder output").into());
     };
-    let mut fields = [String::new(), String::new(), String::new(), String::new()];
-    for (field, hex) in fields.iter_mut().zip([subject, sender, sent_date, body]) {
-        *field = local_store::decode_hex(hex)?;
-    }
+    let fields = [
+        local_store::decode_hex(subject)?,
+        local_store::decode_hex(sender)?,
+        local_store::decode_hex(sent_date)?,
+        local_store::decode_hex(body)?,
+        local_store::decode_hex(html)?,
+    ];
     Ok(Message {
         uid: uid.parse()?,
         fields,
@@ -268,7 +264,41 @@ fn decode_row(line: &str) -> Result<Message, SyncError> {
 mod tests {
     use super::*;
     use crate::sqlite::Connection;
-    use std::{collections::HashSet, fs, time::SystemTime};
+    use std::{fs, time::SystemTime};
+
+    #[test]
+    fn decodes_alternatives_and_removes_active_content() -> Result<(), SyncError> {
+        let multipart = concat!(
+            "Content-Type: multipart/alternative; boundary=part\r\n\r\n",
+            "--part\r\nContent-Type: text/plain; charset=iso-8859-1\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\nCaf=E9\r\n",
+            "--part\r\nContent-Type: text/html\r\n\r\n",
+            "<p onclick='attack()'>Hello <strong>world</strong></p>",
+            "<img src='https://example.com/pixel'><script>attack()</script>",
+            "<a href='javascript:attack()'>Details</a>\r\n--part--\r\n"
+        );
+        let html = concat!(
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<style>danger</style><p>Lunch &amp; tea</p><p>Next week</p>"
+        );
+        let messages = decode_messages(vec![
+            (1, multipart.as_bytes().to_vec()),
+            (2, html.as_bytes().to_vec()),
+            (3, b"Content-Type: text/plain\r\n\r\n<test> & tea".to_vec()),
+        ])?;
+        assert_eq!(messages[0].fields[3], "Café");
+        assert_eq!(
+            messages[0].fields[4],
+            "<p>Hello <strong>world</strong></p>Details"
+        );
+        assert_eq!(messages[1].fields[3], "Lunch & tea\nNext week");
+        assert_eq!(
+            messages[1].fields[4],
+            "<p>Lunch &amp; tea</p><p>Next week</p>"
+        );
+        assert_eq!(messages[2].fields[4], "<pre>&lt;test&gt; &amp; tea</pre>");
+        Ok(())
+    }
 
     #[test]
     fn folder_sync_migrates_inbox_and_saves_folder_changes_atomically() -> Result<(), SyncError> {
@@ -290,9 +320,11 @@ mod tests {
                  INSERT INTO local_inbox_messages VALUES (42, 1, 'Legacy', '', '', 'Original body')",
             )?;
             assert_eq!(local_store::open_mailbox(&path)?.0, 0);
+            // Legacy rows stay readable until a successful sync refreshes their HTML.
+            assert!(local_store::stored_uids(&path, "INBOX", 42)?.is_empty());
             assert_eq!(
-                local_store::stored_uids(&path, "INBOX", 42)?,
-                HashSet::from([1])
+                local_store::show_message(&path, "INBOX", 1)?[4],
+                "Original body"
             );
             assert!(local_store::stored_uids(&path, "Archive", 42)?.is_empty());
 
@@ -337,6 +369,11 @@ mod tests {
             );
             assert_eq!(db.integers("SELECT COUNT(*) FROM local_messages WHERE folder = 'Archive' AND uid = 1 AND subject = 'Legacy' AND body = 'Original body' AND flags = '\\Seen'")?, vec![1]);
             assert_eq!(db.integers("SELECT COUNT(*) FROM local_folders")?, vec![2]);
+            assert_eq!(
+                local_store::show_html(&path, "Archive", 1)?,
+                "<pre>Original body</pre>"
+            );
+            assert!(local_store::stored_uids(&path, "Archive", 42)?.contains(&1));
             let hits = local_store::search_messages(&path, "legacy original")?;
             assert_eq!(hits.len(), 1);
             assert_eq!(&hits[0][..2], ["Archive", "1"]);
