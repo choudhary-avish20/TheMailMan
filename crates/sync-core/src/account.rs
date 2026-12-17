@@ -13,12 +13,44 @@ pub(crate) struct Account {
     pub username: String,
 }
 
-pub(crate) fn provider_host(provider: &str) -> Option<&'static str> {
-    match provider {
-        "yahoo" => Some("imap.mail.yahoo.com"),
-        "icloud" => Some("imap.mail.me.com"),
-        _ => None,
-    }
+pub(crate) struct Servers<'a> {
+    pub imap: &'a str,
+    pub smtp: &'a str,
+    pub port: u16,
+}
+
+fn valid_host(host: &str) -> bool {
+    host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+// Keep both endpoints in the provider key so a changed host cannot reuse a saved secret.
+pub(crate) fn servers(provider: &str) -> Option<Servers<'_>> {
+    let (imap, smtp, port) = match provider {
+        "yahoo" => ("imap.mail.yahoo.com", "smtp.mail.yahoo.com", 465),
+        "icloud" => ("imap.mail.me.com", "smtp.mail.me.com", 587),
+        _ => {
+            let mut parts = provider.strip_prefix("custom:")?.split(':');
+            let (imap, smtp, port) = (parts.next()?, parts.next()?, parts.next()?.parse().ok()?);
+            if !valid_host(imap)
+                || !valid_host(smtp)
+                || !matches!(port, 465 | 587)
+                || parts.next().is_some()
+            {
+                return None;
+            }
+            (imap, smtp, port)
+        }
+    };
+    Some(Servers { imap, smtp, port })
 }
 
 pub(crate) fn prompt_password() -> io::Result<String> {

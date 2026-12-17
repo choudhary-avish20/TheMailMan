@@ -2,11 +2,11 @@
 
 TheMailMan is an iOS mail client in development for people who manage several email accounts. The goal is to make switching inboxes easy and keep the active account visible, from opening a message to choosing the address you send from.
 
-**Current status:** The Rust sync engine and command-line client work with a local Dovecot server. You can sync folders, read cached messages, and search offline. The iOS app, hosted API, Gmail integration, and sending are planned.
+**Current status** — The CLI syncs folders, searches cached mail, reads plain text and sanitized HTML, sends plain-text messages and downloads attachments on request. Basic iCloud sync, search and Keychain reuse have passed live testing. SMTP and selective downloads have passed local tests. The hosted API and iOS app are planned.
 
 ## What v1 will do
 
-- Switch between Yahoo, iCloud, and Gmail from an account sidebar.
+- Switch between iCloud, personal-domain mail, and eventually Yahoo from an account sidebar.
 - Browse each account’s folders and refresh its message list.
 - Read plain-text and HTML email with remote content blocked by default.
 - Search the selected account by sender, subject, or message text.
@@ -19,9 +19,9 @@ TheMailMan is an iOS mail client in development for people who manage several em
 | Sync engine and CLI | Rust, Tokio, `async-imap` | Implemented |
 | Local storage and search | System SQLite library with FTS5 | Implemented |
 | MIME decoding and HTML cleanup | Python 3 standard library | Implemented |
-| Remote IMAP connections | OpenSSL 3, app-specific passwords | iCloud verified live, Yahoo supported but unverified |
+| Remote IMAP connections | OpenSSL 3, app-specific passwords | iCloud, configurable mail hosts and Yahoo |
 | Local testing | Docker and Dovecot, Python fixtures | Implemented |
-| Sending and Gmail access | SMTP, OAuth 2.0, XOAUTH2 | Planned |
+| Sending | Python smtplib, TLS, optional IMAP APPEND | Tested with local fixtures |
 | Hosted API | Rust web service on Azure, deployed with Docker Compose | Planned |
 | iOS app | Swift, SwiftUI, Keychain | Planned |
 
@@ -49,6 +49,41 @@ db="$HOME/.mailman/icloud.sqlite3"
 Enter the app-specific password at the hidden prompt on the first sync. After a successful remote fetch, the CLI saves it in macOS Keychain. Subsequent syncs reuse it. macOS may request permission to access the item. If lookup fails, the CLI prompts for this sync only and skips saving. Databases with the same provider and username share the credential. Mail remains in the local SQLite database.
 
 To replace a password, run `"$bin" forget-password "$db"` and sync again. Forgetting removes the local Keychain entry and leaves messages intact. It does not revoke the password with the provider. Other platforms continue to prompt on each remote sync.
+
+### Register a mailbox
+
+Use a separate database for each account. Run only the registration command for the account you want. Replace the examples with your full address and trusted provider hosts. The custom profile supports IMAP over TLS on 993 and SMTP with STARTTLS on 587 or implicit TLS on 465. It assumes the same address and password for both protocols.
+
+```sh
+mkdir -p "$HOME/.mailman"
+chmod 700 "$HOME/.mailman"
+bin=target/debug/mailman-cli
+"$bin" add-account "$HOME/.mailman/icloud.sqlite3" icloud me@icloud.com
+"$bin" add-account "$HOME/.mailman/domain.sqlite3" custom me@example.org imap.example.org smtp.example.org 587
+"$bin" add-account "$HOME/.mailman/yahoo.sqlite3" yahoo me@yahoo.com
+```
+
+### Send plain text
+
+Set `db` to the selected account database. Use the registered address as the sender. The command accepts one recipient and reads the UTF-8 body from standard input. Running it submits real mail.
+
+```sh
+printf '%s\n' 'A test from TheMailMan.' | "$bin" send "$db" \
+  --from me@icloud.com --to recipient@example.org --subject 'MailMan test'
+```
+
+SMTP acceptance does not guarantee delivery. Check the recipient and Sent folder. By default the provider handles filing. If it does not keep a copy, add `--sent-folder "Sent Messages"` with the actual IMAP folder name on future sends. This appends the same message once. If filing fails after acceptance, check the mailbox before taking further action. Resending can duplicate delivery.
+
+### Download a received attachment
+
+Sync requests headers, MIME structure and readable text sections. It skips named or attachment-marked parts and binary payloads. Listing and downloading require a connection and a previously synced UID. Use the part number from the listing and specify a new output path.
+
+```sh
+"$bin" attachments "$db" INBOX 7
+"$bin" fetch-attachment "$db" INBOX 7 2 "$HOME/Downloads/mailman-test.pdf"
+```
+
+The CLI checks folder UID validity and refuses to overwrite existing files. Downloads are decoded in memory. Sending attachments is outside the current CLI.
 
 ### Sync a disposable mailbox
 
@@ -115,7 +150,7 @@ The default view prints headers and plain text. The `--html` option prints the s
 
 ## Development checks
 
-The workspace tests use Python 3 for MIME decoding. They run without a live mailbox.
+Workspace tests use Python 3 and OpenSSL 3 for MIME and local TLS fixtures. They run without a live mailbox.
 
 ```sh
 cargo fmt --all -- --check

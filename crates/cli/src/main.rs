@@ -6,7 +6,7 @@ use mailman_core::local_store;
 enum CliError {
     Usage,
     Database(io::Error),
-    Sync(Box<dyn std::error::Error + Send + Sync>),
+    Mail(Box<dyn std::error::Error + Send + Sync>),
     Imap(io::Error),
     ReadFixture { path: PathBuf, source: io::Error },
 }
@@ -21,6 +21,14 @@ async fn main() -> ExitCode {
             eprintln!("       mailman-cli add-account <database-path> <yahoo|icloud> <username>");
             #[cfg(target_os = "macos")]
             eprintln!("       mailman-cli forget-password <database-path>");
+            eprintln!(
+                "       mailman-cli add-account <db> custom <email> <imap-host> <smtp-host> <465|587>"
+            );
+            eprintln!(
+                "       mailman-cli send <db> --from <address> --to <address> --subject <subject> [--sent-folder <folder>] < body.txt"
+            );
+            eprintln!("       mailman-cli attachments <db> <folder> <uid>");
+            eprintln!("       mailman-cli fetch-attachment <db> <folder> <uid> <part> <new-file>");
             eprintln!("       mailman-cli sync <database-path>");
             eprintln!("       mailman-cli list <database-path> [folder]");
             eprintln!("       mailman-cli search <database-path> <terms...>");
@@ -31,8 +39,8 @@ async fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
-        Err(CliError::Sync(error)) => {
-            eprintln!("Could not sync mailbox: {error}");
+        Err(CliError::Mail(error)) => {
+            eprintln!("Mail operation failed: {error}");
             ExitCode::FAILURE
         }
         Err(CliError::Imap(error)) => {
@@ -59,10 +67,68 @@ async fn run() -> Result<(), CliError> {
             println!("No saved app password remains for this account.");
             return Ok(());
         }
+        Some("send") => {
+            let [
+                from_flag,
+                from,
+                to_flag,
+                to,
+                subject_flag,
+                subject,
+                extra @ ..,
+            ] = remaining.as_slice()
+            else {
+                return Err(CliError::Usage);
+            };
+            if from_flag != "--from" || to_flag != "--to" || subject_flag != "--subject" {
+                return Err(CliError::Usage);
+            }
+            let folder = match extra {
+                [] => None,
+                [flag, name] if flag == "--sent-folder" && !name.is_empty() => Some(utf8(name)?),
+                _ => return Err(CliError::Usage),
+            };
+            let body = io::read_to_string(io::stdin()).map_err(CliError::Database)?;
+            return mailman_core::submission::send(
+                &PathBuf::from(path),
+                utf8(from)?,
+                utf8(to)?,
+                utf8(subject)?,
+                body,
+                folder,
+            )
+            .await
+            .map_err(CliError::Mail);
+        }
+        Some(cmd @ ("attachments" | "fetch-attachment")) => {
+            let [folder, uid, extra @ ..] = remaining.as_slice() else {
+                return Err(CliError::Usage);
+            };
+            let uid = utf8(uid)?
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or(CliError::Usage)?;
+            let download = match (cmd, extra) {
+                ("attachments", []) => None,
+                ("fetch-attachment", [part, dest]) => {
+                    Some((utf8(part)?, std::path::Path::new(dest)))
+                }
+                _ => return Err(CliError::Usage),
+            };
+            return mailman_core::local_sync::attachments(
+                path.into(),
+                utf8(folder)?,
+                uid,
+                download,
+            )
+            .await
+            .map_err(CliError::Mail);
+        }
         Some("sync") if remaining.is_empty() => {
             return mailman_core::local_sync::sync_mailbox(PathBuf::from(path))
                 .await
-                .map_err(CliError::Sync);
+                .map_err(CliError::Mail);
         }
         Some(command @ ("add-account" | "list" | "show" | "search")) => {
             return browse_or_register(command, PathBuf::from(path), &remaining);
@@ -108,7 +174,13 @@ async fn run() -> Result<(), CliError> {
 
 fn browse_or_register(command: &str, path: PathBuf, args: &[OsString]) -> Result<(), CliError> {
     match (command, args) {
-        ("add-account", [provider, username]) => {
+        ("add-account", [kind, username, imap, smtp, port]) if kind == "custom" => {
+            let provider = format!("custom:{}:{}:{}", utf8(imap)?, utf8(smtp)?, utf8(port)?);
+            local_store::add_account(&path, &provider, utf8(username)?)
+                .map_err(CliError::Database)?;
+            println!("Custom mailbox registered. Run sync to sign in.");
+        }
+        ("add-account", [provider, username]) if provider == "yahoo" || provider == "icloud" => {
             local_store::add_account(&path, utf8(provider)?, utf8(username)?)
                 .map_err(CliError::Database)?;
             println!("Account added. Run sync to sign in with an app-specific password.");

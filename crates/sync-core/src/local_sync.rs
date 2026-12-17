@@ -22,16 +22,15 @@ use tokio::{
 };
 
 use crate::{
-    account::{TlsProcess, prompt_password, provider_host},
+    account::{Account, TlsProcess, prompt_password, servers},
     local_store::{self, FolderSnapshot, Message},
 };
 
-type SyncError = Box<dyn Error + Send + Sync>;
+pub(crate) type SyncError = Box<dyn Error + Send + Sync>;
 
 type RawFolder = FolderSnapshot<Vec<(u32, Vec<u8>)>>;
 
 // Only a confirmed missing item permits a write after successful authentication.
-#[cfg(any(target_os = "macos", test))]
 fn resolve_password(
     saved: io::Result<Option<String>>,
     prompt: impl FnOnce() -> io::Result<String>,
@@ -44,6 +43,40 @@ fn resolve_password(
             Ok((prompt()?, false))
         }
     }
+}
+
+pub(crate) async fn credentials(account: Account) -> Result<(Account, String, bool), SyncError> {
+    servers(&account.provider).ok_or_else(|| io::Error::other("Unsupported remote account"))?;
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let saved = crate::keychain::Keychain::new(&account.provider, &account.username)?.read();
+        #[cfg(not(target_os = "macos"))]
+        let saved = Ok(None);
+        let (password, save) = resolve_password(saved, prompt_password)?;
+        Ok((account, password, save))
+    })
+    .await?
+}
+
+pub(crate) async fn remember(
+    account: Account,
+    password: String,
+    save: bool,
+) -> Result<(), SyncError> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = (account, password, save);
+    #[cfg(target_os = "macos")]
+    if save {
+        let result = tokio::task::spawn_blocking(move || {
+            crate::keychain::Keychain::new(&account.provider, &account.username)?.save(&password)
+        })
+        .await?;
+        match result {
+            Ok(()) => eprintln!("App password saved in macOS Keychain."),
+            Err(error) => eprintln!("Could not save app password: {error}."),
+        }
+    }
+    Ok(())
 }
 
 pub async fn sync_mailbox(database: PathBuf) -> Result<(), SyncError> {
@@ -63,36 +96,15 @@ pub async fn sync_mailbox(database: PathBuf) -> Result<(), SyncError> {
         })
         .await??
     } else {
-        let host = provider_host(&account.provider)
-            .ok_or_else(|| io::Error::other("Unsupported account provider"))?;
-        #[cfg(target_os = "macos")]
-        let (account, password, needs_save) = tokio::task::spawn_blocking(move || {
-            let saved =
-                crate::keychain::Keychain::new(&account.provider, &account.username)?.read();
-            let (password, needs_save) = resolve_password(saved, prompt_password)?;
-            Ok::<_, io::Error>((account, password, needs_save))
-        })
-        .await??;
-        #[cfg(not(target_os = "macos"))]
-        let password = tokio::task::spawn_blocking(prompt_password).await??;
+        let (account, password, needs_save) = credentials(account).await?;
+        let host = servers(&account.provider).unwrap().imap;
         let (_tls, stream) = TlsProcess::connect(host, 993)?;
         let folders = timeout(
             Duration::from_secs(900),
             fetch_mailbox(stream, database.clone(), &account.username, &password),
         )
         .await??;
-        #[cfg(target_os = "macos")]
-        if needs_save {
-            let result = tokio::task::spawn_blocking(move || {
-                crate::keychain::Keychain::new(&account.provider, &account.username)?
-                    .save(&password)
-            })
-            .await?;
-            match result {
-                Ok(()) => eprintln!("App password saved in macOS Keychain."),
-                Err(error) => eprintln!("Could not save app password: {error}. Continuing sync."),
-            }
-        }
+        remember(account, password, needs_save).await?;
         folders
     };
     tokio::task::spawn_blocking(move || {
@@ -122,6 +134,54 @@ pub async fn sync_mailbox(database: PathBuf) -> Result<(), SyncError> {
     .await?
 }
 
+async fn login<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
+    stream: T,
+    username: &str,
+    password: &str,
+) -> Result<Session<T>, SyncError> {
+    let mut client = async_imap::Client::new(stream);
+    timeout(Duration::from_secs(15), client.read_response())
+        .await??
+        .ok_or_else(|| io::Error::other("No greeting from the IMAP server"))?;
+    let session = client.login(username, password).await.map_err(|_| {
+        io::Error::other("IMAP login failed. Check the username and app-specific password. On macOS, use forget-password <database-path> to clear a saved password.")
+    })?;
+
+    Ok(session)
+}
+
+pub async fn attachments(
+    database: PathBuf,
+    folder: &str,
+    uid: u32,
+    download: Option<(&str, &std::path::Path)>,
+) -> Result<(), SyncError> {
+    let validity = local_store::message_validity(&database, folder, uid)?;
+    let account = local_store::registered(&database)?;
+    let (account, password, save) = if account.provider == "fixture" {
+        (account, "mailman-local-test".to_string(), false)
+    } else {
+        credentials(account).await?
+    };
+    timeout(Duration::from_secs(300), async {
+        if account.provider == "fixture" {
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, 1144)).await?;
+            let mut session = login(stream, &account.username, &password).await?;
+            crate::parts::attachments(&mut session, folder, validity, uid, download).await?;
+            session.logout().await?;
+        } else {
+            let (_tls, stream) =
+                TlsProcess::connect(servers(&account.provider).unwrap().imap, 993)?;
+            let mut session = login(stream, &account.username, &password).await?;
+            crate::parts::attachments(&mut session, folder, validity, uid, download).await?;
+            session.logout().await?;
+        }
+        Ok::<_, SyncError>(())
+    })
+    .await??;
+    remember(account, password, save).await
+}
+
 async fn fetch_mailbox<T>(
     stream: T,
     database: PathBuf,
@@ -131,14 +191,7 @@ async fn fetch_mailbox<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
-    let mut client = async_imap::Client::new(stream);
-    timeout(Duration::from_secs(15), client.read_response())
-        .await??
-        .ok_or_else(|| io::Error::other("No greeting from the IMAP server"))?;
-    let mut session = client.login(username, password).await.map_err(|_| {
-        io::Error::other("IMAP login failed. Check the username and app-specific password. On macOS, use forget-password <database-path> to clear a saved password.")
-    })?;
-
+    let mut session = login(stream, username, password).await?;
     let mut names = BTreeSet::new();
     {
         let mut folders = std::pin::pin!(session.list(Some(""), Some("*")).await?);
@@ -207,22 +260,7 @@ where
         .copied()
         .filter(|uid| !stored_uids.contains(uid))
     {
-        let mut fetches = std::pin::pin!(
-            session
-                .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
-                .await?
-        );
-        let mut message = None;
-        while let Some(fetch) = fetches.try_next().await? {
-            if fetch.uid == Some(uid) {
-                message = fetch.body().map(<[u8]>::to_vec);
-            }
-        }
-        let message = message.ok_or_else(|| {
-            io::Error::other(format!(
-                "Message {uid} in {name} disappeared during sync. Run sync again."
-            ))
-        })?;
+        let message = crate::parts::readable(session, uid).await?;
         messages.push((uid, message));
     }
     Ok(FolderSnapshot {
@@ -513,6 +551,86 @@ mod tests {
         let cleanup = fs::remove_dir_all(dir);
         result?;
         cleanup?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::net::UnixStream as Socket,
+    };
+    use tokio::net::UnixStream;
+
+    // A scripted peer checks actual async-imap requests. No listener or account is needed.
+    #[test]
+    fn selective_sync_and_explicit_attachment() -> Result<(), SyncError> {
+        let (client, mut peer) = Socket::pair()?;
+        client.set_nonblocking(true)?;
+        peer.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let server = std::thread::spawn(move || {
+            let mut input = BufReader::new(peer.try_clone().unwrap());
+            let header = "Subject: Notes\r\nFrom: test@example.org\r\n\r\n";
+            let structure = r#"((("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "QUOTED-PRINTABLE" 9 1)("TEXT" "HTML" NIL NIL NIL "7BIT" 9 1) "ALTERNATIVE")("APPLICATION" "OCTET-STREAM" ("NAME" "file.bin") NIL NIL "BASE64" 4 NIL ("ATTACHMENT" ("FILENAME" "file.bin")))("TEXT" "PLAIN" NIL NIL NIL "7BIT" 50 1 NIL ("ATTACHMENT" NIL)) "MIXED")"#;
+            let meta = format!(
+                "* 1 FETCH (UID 7 BODYSTRUCTURE {structure} BODY[HEADER] {{{}}}\r\n{header})\r\n",
+                header.len()
+            );
+            peer.write_all(b"* OK ready\r\n").unwrap();
+            for (expected, response) in [
+                ("LOGIN", ""),
+                ("UID FETCH 7 (UID BODYSTRUCTURE BODY.PEEK[HEADER])", &meta),
+                (
+                    "UID FETCH 7 (UID BODY.PEEK[1.1] BODY.PEEK[1.2])",
+                    "* 1 FETCH (UID 7 BODY[1.1] {9}\r\nCaf=C3=A9 BODY[1.2] {9}\r\n<p>Hi</p>)\r\n",
+                ),
+                ("EXAMINE", "* 1 EXISTS\r\n* OK [UIDVALIDITY 42] valid\r\n"),
+                ("UID FETCH 7 (UID BODYSTRUCTURE BODY.PEEK[HEADER])", &meta),
+                (
+                    "UID FETCH 7 (UID BODY.PEEK[2])",
+                    "* 1 FETCH (UID 7 BODY[2] {4}\r\nAP9B)\r\n",
+                ),
+                ("EXAMINE", "* OK [UIDVALIDITY 43] changed\r\n"),
+            ] {
+                let mut line = String::new();
+                input.read_line(&mut line).unwrap();
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                assert!(
+                    command.starts_with(expected),
+                    "{command:?} expected {expected:?}"
+                );
+                write!(peer, "{response}{tag} OK complete\r\n").unwrap();
+            }
+        });
+        let path = std::env::temp_dir().join(format!(
+            "mailman-part-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let mut session = login(UnixStream::from_std(client)?, "fixture", "dummy").await?;
+                let raw = crate::parts::readable(&mut session, 7).await?;
+                let decoded = decode_messages(vec![(7, raw)])?;
+                assert_eq!(decoded[0].fields[0], "Notes");
+                assert_eq!(decoded[0].fields[3], "Café");
+                assert_eq!(decoded[0].fields[4], "<p>Hi</p>");
+                crate::parts::attachments(&mut session, "INBOX", 42, 7, Some(("2", &path))).await?;
+                assert_eq!(std::fs::read(&path)?, [0, 255, 65]);
+                std::fs::remove_file(&path)?;
+                let error = crate::parts::attachments(&mut session, "INBOX", 42, 7, None)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("UIDVALIDITY"));
+                Ok::<_, SyncError>(())
+            })?;
+        server.join().unwrap();
         Ok(())
     }
 }

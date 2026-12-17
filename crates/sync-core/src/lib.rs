@@ -16,3 +16,6 @@ pub fn parse_folders(fixture: &str) -> Vec<&str> {
         .filter(|line| !line.is_empty())
         .collect()
 }
+
+mod parts;
+pub mod submission;

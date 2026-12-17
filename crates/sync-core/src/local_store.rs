@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    account::{Account, provider_host},
+    account::{Account, servers},
     sqlite::Connection,
 };
 
@@ -27,13 +27,13 @@ pub(crate) struct FolderSnapshot<T> {
 }
 
 pub fn add_account(path: &Path, provider: &str, username: &str) -> io::Result<()> {
-    if provider_host(provider).is_none()
+    if servers(provider).is_none()
         || username.trim() != username
         || username.is_empty()
         || username.contains(char::is_control)
     {
         return Err(io::Error::other(
-            "Supply yahoo or icloud and a valid IMAP username",
+            "Supply a supported provider, valid hosts and an IMAP username",
         ));
     }
     OpenOptions::new()
@@ -142,6 +142,23 @@ pub(crate) fn open_mailbox(path: &Path) -> io::Result<(i64, Account)> {
 pub fn forget_password(path: &Path) -> io::Result<()> {
     let account = read_account(&existing_database(path)?)?;
     crate::keychain::Keychain::new(&account.provider, &account.username)?.forget()
+}
+
+pub(crate) fn registered(path: &Path) -> io::Result<Account> {
+    read_account(&existing_database(path)?)
+}
+
+pub(crate) fn message_validity(path: &Path, folder: &str, uid: u32) -> io::Result<u32> {
+    let rows = existing_database(path)?.integers(&format!(
+        "SELECT uid_validity FROM local_messages WHERE folder={} AND uid={uid}",
+        sqlite_text(folder)
+    ))?;
+    match rows.as_slice() {
+        [value] => u32::try_from(*value).map_err(io::Error::other),
+        _ => Err(io::Error::other(
+            "Message not found. Sync before fetching attachments.",
+        )),
+    }
 }
 
 fn read_account(db: &Connection) -> io::Result<Account> {

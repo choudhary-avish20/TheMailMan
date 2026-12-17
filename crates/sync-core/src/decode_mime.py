@@ -5,6 +5,7 @@ from email.parser import BytesParser
 from html import escape
 from html.parser import HTMLParser
 import sys
+from io import BytesIO
 
 
 class MessageHTML(HTMLParser):
@@ -71,12 +72,29 @@ def decode_part(part):
 def message_bodies(message):
     plain = decode_part(message.get_body(preferencelist=("plain",)))
     source = decode_part(message.get_body(preferencelist=("html",)))
+    return render_bodies(plain, source)
+
+
+def render_bodies(plain, source):
     markup, visible = MessageHTML().render(source)
     if not plain.strip():
         plain = visible
     if not visible:
         markup = f"<pre>{escape(plain)}</pre>"
     return plain, markup
+
+
+def selected_parts(parser, raw):
+    stream = BytesIO(raw)
+    header_size = int(stream.readline().split()[1])
+    message = parser.parsebytes(stream.read(header_size), headersonly=True)
+    bodies = {"text/plain": [], "text/html": []}
+    while line := stream.readline():
+        size, kind, charset, encoding = line.decode("ascii").split()
+        header = f"Content-Type: {kind}; charset={charset}\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n"
+        part = parser.parsebytes(header.encode("ascii") + stream.read(int(size)))
+        bodies[kind].append(decode_part(part))
+    return message, render_bodies("\n".join(bodies["text/plain"]), "\n".join(bodies["text/html"]))
 
 
 def read_messages(stream):
@@ -91,12 +109,16 @@ def read_messages(stream):
         if len(raw) != size or uid in messages:
             raise ValueError("Incomplete or duplicate message in inbox snapshot")
 
-        message = parser.parsebytes(raw)
+        if raw.startswith(b"\0parts "):
+            message, bodies = selected_parts(parser, raw)
+        else:
+            message = parser.parsebytes(raw)
+            bodies = message_bodies(message)
         messages[uid] = (
             str(message.get("Subject", "")),
             str(message.get("From", "")),
             str(message.get("Date", "")),
-            *message_bodies(message),
+            *bodies,
         )
 
     raise ValueError("Incomplete inbox snapshot")

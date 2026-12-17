@@ -87,7 +87,7 @@ pub(super) struct Keychain {
 }
 impl Keychain {
     pub fn new(provider: &str, username: &str) -> io::Result<Self> {
-        if super::account::provider_host(provider).is_none() || username.is_empty() {
+        if super::account::servers(provider).is_none() || username.is_empty() {
             return Err(io::Error::other("Expected a registered remote account"));
         }
         Ok(Self {
