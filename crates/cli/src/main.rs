@@ -19,6 +19,8 @@ async fn main() -> ExitCode {
             eprintln!("Usage: mailman-cli list-folders <fixture-path>");
             eprintln!("       mailman-cli list-imap-folders <fixture-port>");
             eprintln!("       mailman-cli add-account <database-path> <yahoo|icloud> <username>");
+            #[cfg(target_os = "macos")]
+            eprintln!("       mailman-cli forget-password <database-path>");
             eprintln!("       mailman-cli sync <database-path>");
             eprintln!("       mailman-cli list <database-path> [folder]");
             eprintln!("       mailman-cli search <database-path> <terms...>");
@@ -51,6 +53,12 @@ async fn run() -> Result<(), CliError> {
     let remaining: Vec<_> = args.collect();
 
     match command.to_str() {
+        #[cfg(target_os = "macos")]
+        Some("forget-password") if remaining.is_empty() => {
+            local_store::forget_password(&PathBuf::from(path)).map_err(CliError::Database)?;
+            println!("No saved app password remains for this account.");
+            return Ok(());
+        }
         Some("sync") if remaining.is_empty() => {
             return mailman_core::local_sync::sync_mailbox(PathBuf::from(path))
                 .await

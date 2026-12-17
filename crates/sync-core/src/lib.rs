@@ -1,4 +1,6 @@
 mod account;
+#[cfg(target_os = "macos")]
+mod keychain;
 
 pub mod local_store;
 mod sqlite;

@@ -30,6 +30,22 @@ type SyncError = Box<dyn Error + Send + Sync>;
 
 type RawFolder = FolderSnapshot<Vec<(u32, Vec<u8>)>>;
 
+// Only a confirmed missing item permits a write after successful authentication.
+#[cfg(any(target_os = "macos", test))]
+fn resolve_password(
+    saved: io::Result<Option<String>>,
+    prompt: impl FnOnce() -> io::Result<String>,
+) -> io::Result<(String, bool)> {
+    match saved {
+        Ok(Some(password)) => Ok((password, false)),
+        Ok(None) => Ok((prompt()?, true)),
+        Err(error) => {
+            eprintln!("{error}. Using a one-time prompt without saving.");
+            Ok((prompt()?, false))
+        }
+    }
+}
+
 pub async fn sync_mailbox(database: PathBuf) -> Result<(), SyncError> {
     let path = database.clone();
     let (revision, account) =
@@ -49,13 +65,35 @@ pub async fn sync_mailbox(database: PathBuf) -> Result<(), SyncError> {
     } else {
         let host = provider_host(&account.provider)
             .ok_or_else(|| io::Error::other("Unsupported account provider"))?;
+        #[cfg(target_os = "macos")]
+        let (account, password, needs_save) = tokio::task::spawn_blocking(move || {
+            let saved =
+                crate::keychain::Keychain::new(&account.provider, &account.username)?.read();
+            let (password, needs_save) = resolve_password(saved, prompt_password)?;
+            Ok::<_, io::Error>((account, password, needs_save))
+        })
+        .await??;
+        #[cfg(not(target_os = "macos"))]
         let password = tokio::task::spawn_blocking(prompt_password).await??;
         let (_tls, stream) = TlsProcess::connect(host, 993)?;
-        timeout(
+        let folders = timeout(
             Duration::from_secs(900),
             fetch_mailbox(stream, database.clone(), &account.username, &password),
         )
-        .await??
+        .await??;
+        #[cfg(target_os = "macos")]
+        if needs_save {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::keychain::Keychain::new(&account.provider, &account.username)?
+                    .save(&password)
+            })
+            .await?;
+            match result {
+                Ok(()) => eprintln!("App password saved in macOS Keychain."),
+                Err(error) => eprintln!("Could not save app password: {error}. Continuing sync."),
+            }
+        }
+        folders
     };
     tokio::task::spawn_blocking(move || {
         let mut folders = Vec::with_capacity(raw_folders.len());
@@ -98,7 +136,7 @@ where
         .await??
         .ok_or_else(|| io::Error::other("No greeting from the IMAP server"))?;
     let mut session = client.login(username, password).await.map_err(|_| {
-        io::Error::other("IMAP login failed. Check the username and app-specific password.")
+        io::Error::other("IMAP login failed. Check the username and app-specific password. On macOS, use forget-password <database-path> to clear a saved password.")
     })?;
 
     let mut names = BTreeSet::new();
@@ -267,6 +305,24 @@ mod tests {
     use std::{fs, time::SystemTime};
 
     #[test]
+    fn credential_lookup_controls_prompt_and_save() {
+        let prompt = || Ok("entered".to_owned());
+        assert_eq!(
+            resolve_password(Ok(Some("stored".into())), || panic!("unexpected prompt")).unwrap(),
+            ("stored".into(), false)
+        );
+        assert_eq!(
+            resolve_password(Ok(None), prompt).unwrap(),
+            ("entered".into(), true)
+        );
+        assert_eq!(
+            resolve_password(Err(io::Error::other("unavailable")), prompt).unwrap(),
+            ("entered".into(), false)
+        );
+        assert!(resolve_password(Ok(None), || Err(io::Error::other("cancelled"))).is_err());
+    }
+
+    #[test]
     fn decodes_alternatives_and_removes_active_content() -> Result<(), SyncError> {
         let multipart = concat!(
             "Content-Type: multipart/alternative; boundary=part\r\n\r\n",
@@ -297,6 +353,79 @@ mod tests {
             "<p>Lunch &amp; tea</p><p>Next week</p>"
         );
         assert_eq!(messages[2].fields[4], "<pre>&lt;test&gt; &amp; tea</pre>");
+        Ok(())
+    }
+
+    #[test]
+    fn searches_visible_html_across_folder_moves_and_isolates_accounts() -> Result<(), SyncError> {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("mailman-search-{}-{unique}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| -> Result<(), SyncError> {
+            let raw = concat!(
+                "Subject: Agenda\r\nFrom: alex@example.org\r\n",
+                "Content-Type: text/html; charset=windows-1252\r\n",
+                "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+                "<p>Caf=E9 <b>reservation</b></p><iframe src='https://tracker.invalid'>hiddenword</iframe>"
+            );
+            let snapshot = |folder: &str,
+                            uid: u32,
+                            source: &str|
+             -> Result<FolderSnapshot<Vec<Message>>, SyncError> {
+                Ok(FolderSnapshot {
+                    name: folder.into(),
+                    uid_validity: 10,
+                    flags_by_uid: BTreeMap::from([(uid, String::new())]),
+                    messages: decode_messages(vec![(uid, source.as_bytes().to_vec())])?,
+                })
+            };
+            let first = dir.join("first.db");
+            let second = dir.join("second.db");
+            for (path, source) in [(&first, raw), (&second, "Subject: Other\r\n\r\nOther body")] {
+                let revision = local_store::open_mailbox(path)?.0;
+                local_store::store_mailbox(path, revision, &[snapshot("INBOX", 7, source)?])?;
+            }
+            assert_eq!(
+                local_store::show_html(&first, "INBOX", 7)?,
+                "<p>Café <b>reservation</b></p>"
+            );
+            assert_eq!(
+                local_store::show_message(&first, "INBOX", 7)?[4],
+                "Café reservation"
+            );
+            for term in [
+                "Agenda",
+                "alex@example.org",
+                "Café reservation",
+                "agenda alex reservation",
+            ] {
+                let hits = local_store::search_messages(&first, term)?;
+                assert_eq!(hits.len(), 1);
+                assert_eq!(&hits[0][..2], ["INBOX", "7"]);
+                assert!(local_store::search_messages(&second, term)?.is_empty());
+            }
+            for term in ["tracker", "hiddenword", "agenda missing"] {
+                assert!(local_store::search_messages(&first, term)?.is_empty());
+            }
+            let revision = local_store::open_mailbox(&first)?.0;
+            let empty = FolderSnapshot {
+                name: "INBOX".into(),
+                uid_validity: 10,
+                flags_by_uid: BTreeMap::new(),
+                messages: Vec::new(),
+            };
+            local_store::store_mailbox(&first, revision, &[empty, snapshot("Archive", 12, raw)?])?;
+            let hits = local_store::search_messages(&first, "reservation")?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(&hits[0][..2], ["Archive", "12"]);
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(dir);
+        result?;
+        cleanup?;
         Ok(())
     }
 

@@ -19,7 +19,7 @@ TheMailMan is an iOS mail client in development for people who manage several em
 | Sync engine and CLI | Rust, Tokio, `async-imap` | Implemented |
 | Local storage and search | System SQLite library with FTS5 | Implemented |
 | MIME decoding and HTML cleanup | Python 3 standard library | Implemented |
-| Remote IMAP connections | OpenSSL 3, app-specific passwords | Yahoo and iCloud support in the CLI, live verification in progress |
+| Remote IMAP connections | OpenSSL 3, app-specific passwords | iCloud verified live, Yahoo supported but unverified |
 | Local testing | Docker and Dovecot, Python fixtures | Implemented |
 | Sending and Gmail access | SMTP, OAuth 2.0, XOAUTH2 | Planned |
 | Hosted API | Rust web service on Azure, deployed with Docker Compose | Planned |
@@ -37,6 +37,18 @@ target/debug/mailman-cli list-folders fixtures/folders.txt
 ```
 
 The fixture command reads a file and prints four folders, including `Projects/College`. It works without Docker or an email account.
+
+### Use an existing iCloud mailbox on macOS
+
+```sh
+bin=target/debug/mailman-cli
+db="$HOME/.mailman/icloud.sqlite3"
+"$bin" sync "$db"
+```
+
+Enter the app-specific password at the hidden prompt on the first sync. After a successful remote fetch, the CLI saves it in macOS Keychain. Subsequent syncs reuse it. macOS may request permission to access the item. If lookup fails, the CLI prompts for this sync only and skips saving. Databases with the same provider and username share the credential. Mail remains in the local SQLite database.
+
+To replace a password, run `"$bin" forget-password "$db"` and sync again. Forgetting removes the local Keychain entry and leaves messages intact. It does not revoke the password with the provider. Other platforms continue to prompt on each remote sync.
 
 ### Sync a disposable mailbox
 

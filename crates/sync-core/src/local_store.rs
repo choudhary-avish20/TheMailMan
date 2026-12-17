@@ -117,13 +117,7 @@ pub(crate) fn open_mailbox(path: &Path) -> io::Result<(i64, Account)> {
     )?;
     create_account_table(&db)?;
     db.execute("INSERT OR IGNORE INTO local_account VALUES (1, 'fixture', 'fixture')")?;
-    let mut profiles = db.rows("SELECT provider, username FROM local_account WHERE id = 1")?;
-    let profile = profiles
-        .pop()
-        .ok_or_else(|| io::Error::other("Missing account profile"))?;
-    let [provider, username] = profile
-        .try_into()
-        .map_err(|_| io::Error::other("Invalid account profile"))?;
+    let account = read_account(&db)?;
 
     if !table_exists(&db, "local_search")? {
         db.execute(
@@ -141,7 +135,25 @@ pub(crate) fn open_mailbox(path: &Path) -> io::Result<(i64, Account)> {
     }
     let revision = read_revision(&db)?;
     db.execute("COMMIT")?;
-    Ok((revision, Account { provider, username }))
+    Ok((revision, account))
+}
+
+#[cfg(target_os = "macos")]
+pub fn forget_password(path: &Path) -> io::Result<()> {
+    let account = read_account(&existing_database(path)?)?;
+    crate::keychain::Keychain::new(&account.provider, &account.username)?.forget()
+}
+
+fn read_account(db: &Connection) -> io::Result<Account> {
+    let mut profiles = db.rows("SELECT provider, username FROM local_account WHERE id = 1")?;
+    let profile = profiles
+        .pop()
+        .ok_or_else(|| io::Error::other("Missing account profile"))?;
+    let [provider, username] = profile
+        .try_into()
+        .map_err(|_| io::Error::other("Invalid account profile"))?;
+
+    Ok(Account { provider, username })
 }
 
 pub(crate) fn stored_uids(
