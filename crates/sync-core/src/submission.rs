@@ -20,6 +20,18 @@ pub async fn send(
     body: String,
     sent: Option<&str>,
 ) -> Result<(), Error> {
+    send_with(path, from, to, subject, body, sent, None).await
+}
+
+pub async fn send_with(
+    path: &Path,
+    from: &str,
+    to: &str,
+    subject: &str,
+    body: String,
+    sent: Option<&str>,
+    login: Option<crate::ServerLogin>,
+) -> Result<(), Error> {
     let account = local_store::registered(path)?;
     let local_icloud = account.provider == "icloud"
         && !account.username.contains('@')
@@ -34,7 +46,13 @@ pub async fn send(
     {
         return Err(io::Error::other("Supply a nonempty body and single-line headers").into());
     }
-    let (account, password, save) = credentials(account).await?;
+    let (account, password, save) = match login {
+        Some(auth) => {
+            auth.check(&account)?;
+            (account, auth.password, false)
+        }
+        None => credentials(account).await?,
+    };
     let hosts = servers(&account.provider).unwrap();
     let mut child = Command::new("python3")
         .args([

@@ -262,6 +262,10 @@ dependencies = [
 [[package]]
 name = "mailman-server"
 version = "0.1.0"
+dependencies = [
+ "mailman-core",
+ "tokio",
+]
 
 [[package]]
 name = "memchr"

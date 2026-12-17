@@ -80,9 +80,19 @@ pub(crate) async fn remember(
 }
 
 pub async fn sync_mailbox(database: PathBuf) -> Result<(), SyncError> {
+    sync_with(database, None).await
+}
+
+pub async fn sync_with(
+    database: PathBuf,
+    login: Option<crate::ServerLogin>,
+) -> Result<(), SyncError> {
     let path = database.clone();
     let (revision, account) =
         tokio::task::spawn_blocking(move || local_store::open_mailbox(&path)).await??;
+    if let Some(ref auth) = login {
+        auth.check(&account)?;
+    }
     let raw_folders = if account.provider == "fixture" {
         timeout(Duration::from_secs(30), async {
             let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, 1144)).await?;
@@ -96,7 +106,10 @@ pub async fn sync_mailbox(database: PathBuf) -> Result<(), SyncError> {
         })
         .await??
     } else {
-        let (account, password, needs_save) = credentials(account).await?;
+        let (account, password, needs_save) = match login {
+            Some(auth) => (account, auth.password, false),
+            None => credentials(account).await?,
+        };
         let host = servers(&account.provider).unwrap().imap;
         let (_tls, stream) = TlsProcess::connect(host, 993)?;
         let folders = timeout(

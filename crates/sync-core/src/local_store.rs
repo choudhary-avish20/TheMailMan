@@ -133,6 +133,7 @@ pub(crate) fn open_mailbox(path: &Path) -> io::Result<(i64, Account)> {
              END;",
         )?;
     }
+    db.execute(include_str!("changes.sql"))?;
     let revision = read_revision(&db)?;
     db.execute("COMMIT")?;
     Ok((revision, account))
@@ -347,25 +348,14 @@ pub fn list_messages(path: &Path, folder: &str) -> io::Result<Vec<Vec<String>>> 
 
 /// Search all folders in one synced account, requiring every term to match.
 pub fn search_messages(path: &Path, query: &str) -> io::Result<Vec<Vec<String>>> {
-    // Quote each term for FTS5 so punctuation and words like OR are treated as text.
-    let terms = query
-        .split_whitespace()
-        .filter(|term| term.chars().any(char::is_alphanumeric))
-        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
-        .collect::<Vec<_>>();
-    if terms.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Enter a word or number to search for",
-        ));
-    }
+    let expression = search_expression(query)?;
     let db = existing_database(path)?;
     if !table_exists(&db, "local_search")? {
         return Err(io::Error::other(
             "Run sync on this database to create its search index",
         ));
     }
-    let expression = sqlite_text(&terms.join(" AND "));
+
     db.rows(&format!(
         "SELECT m.folder, m.uid, m.sent_date, m.sender, m.subject, m.flags
          FROM local_search JOIN local_messages AS m ON m.rowid = local_search.rowid
@@ -431,3 +421,21 @@ pub(crate) fn decode_hex(hex: &str) -> io::Result<String> {
     }
     String::from_utf8(bytes).map_err(io::Error::other)
 }
+
+fn search_expression(query: &str) -> io::Result<String> {
+    // Quote each term for FTS5 so punctuation and words like OR are treated as text.
+    let terms = query
+        .split_whitespace()
+        .filter(|term| term.chars().any(char::is_alphanumeric))
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect::<Vec<_>>();
+    if terms.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Enter a word or number to search for",
+        ));
+    }
+    Ok(sqlite_text(&terms.join(" AND ")))
+}
+
+pub mod api;

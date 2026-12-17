@@ -19,3 +19,23 @@ pub fn parse_folders(fixture: &str) -> Vec<&str> {
 
 mod parts;
 pub mod submission;
+
+/// Non-interactive credentials from the server vault, bound to the original mailbox.
+pub struct ServerLogin {
+    pub provider: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl ServerLogin {
+    fn check(&self, profile: &account::Account) -> std::io::Result<()> {
+        if profile.provider != self.provider
+            || profile.username != self.username
+            || account::servers(&self.provider).is_none()
+            || self.password.is_empty()
+        {
+            return Err(std::io::Error::other("Invalid server credential binding"));
+        }
+        Ok(())
+    }
+}

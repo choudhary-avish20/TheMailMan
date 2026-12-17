@@ -1,6 +1,40 @@
 /target/
 /fixtures/imap-check/target/
 
-# Private project planning
+# Local and sensitive files
+.DS_Store
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local SQLite databases
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+
+# Local mailbox data, credentials and HTTPS certificates
+.mailman/
+.mailman-keys/
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+*.token
+*.eml
+*.mbox
+
+# Private project planning and local session handoff
+/AGENTS.md
 /MailMan.md
 /private-notes/

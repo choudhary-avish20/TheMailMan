@@ -2,7 +2,18 @@
 
 TheMailMan is an iOS mail client in development for people who manage several email accounts. The goal is to make switching inboxes easy and keep the active account visible, from opening a message to choosing the address you send from.
 
-**Current status** — The CLI syncs folders, searches cached mail, reads plain text and sanitized HTML, sends plain-text messages and downloads attachments on request. Basic iCloud sync, search and Keychain reuse have passed live testing. SMTP and selective downloads have passed local tests. The hosted API and iOS app are planned.
+## Current status
+
+The CLI and [local HTTPS API](crates/server/README.md) are available for development on macOS. The iOS interface and cloud deployment are still planned.
+
+| Area | Verified | Remaining live checks |
+| --- | --- | --- |
+| iCloud | Sync, reading, search and Keychain reuse | SMTP delivery, Sent copies and attachment downloads |
+| Personal-domain mail | Custom host registration and account isolation with fixtures | Provider login, sending and cross-account search |
+| Yahoo | Provider settings implemented | Optional when an app password is available |
+| Local API | HTTPS over paired sockets, paging, device revocation, sync and restart with fixtures | Localhost listener and live iCloud requests |
+
+Start with the [CLI build](#check-the-build) for an offline check or the [server test guide](crates/server/README.md#build-and-check) for disposable HTTPS tests. Neither requires a mailbox.
 
 ## What v1 will do
 
@@ -22,12 +33,12 @@ TheMailMan is an iOS mail client in development for people who manage several em
 | Remote IMAP connections | OpenSSL 3, app-specific passwords | iCloud, configurable mail hosts and Yahoo |
 | Local testing | Docker and Dovecot, Python fixtures | Implemented |
 | Sending | Python smtplib, TLS, optional IMAP APPEND | Tested with local fixtures |
-| Hosted API | Rust web service on Azure, deployed with Docker Compose | Planned |
+| Local HTTPS API | Rust mailbox workers, Python Uvicorn, libsodium | Local fixtures tested |
 | iOS app | Swift, SwiftUI, Keychain | Planned |
 
 ## Try the CLI
 
-The current development environment is macOS. Building requires a recent Rust toolchain with Cargo and the system SQLite development library. Run these commands from the repository root.
+Run commands from the repository root on macOS. The CLI build uses Rust, Cargo and system SQLite with FTS5. Live sync also needs Python 3 and OpenSSL 3 on your PATH.
 
 ### Check the build
 
@@ -38,21 +49,9 @@ target/debug/mailman-cli list-folders fixtures/folders.txt
 
 The fixture command reads a file and prints four folders, including `Projects/College`. It works without Docker or an email account.
 
-### Use an existing iCloud mailbox on macOS
-
-```sh
-bin=target/debug/mailman-cli
-db="$HOME/.mailman/icloud.sqlite3"
-"$bin" sync "$db"
-```
-
-Enter the app-specific password at the hidden prompt on the first sync. After a successful remote fetch, the CLI saves it in macOS Keychain. Subsequent syncs reuse it. macOS may request permission to access the item. If lookup fails, the CLI prompts for this sync only and skips saving. Databases with the same provider and username share the credential. Mail remains in the local SQLite database.
-
-To replace a password, run `"$bin" forget-password "$db"` and sync again. Forgetting removes the local Keychain entry and leaves messages intact. It does not revoke the password with the provider. Other platforms continue to prompt on each remote sync.
-
 ### Register a mailbox
 
-Use a separate database for each account. Run only the registration command for the account you want. Replace the examples with your full address and trusted provider hosts. The custom profile supports IMAP over TLS on 993 and SMTP with STARTTLS on 587 or implicit TLS on 465. It assumes the same address and password for both protocols.
+Skip registration if the account already has a database. Use a separate database for each account. Run only the registration command for the account you want. Replace the examples with your full address and trusted provider hosts. The custom profile supports IMAP over TLS on 993 and SMTP with STARTTLS on 587 or implicit TLS on 465. It assumes the same address and password for both protocols.
 
 ```sh
 mkdir -p "$HOME/.mailman"
@@ -62,6 +61,23 @@ bin=target/debug/mailman-cli
 "$bin" add-account "$HOME/.mailman/domain.sqlite3" custom me@example.org imap.example.org smtp.example.org 587
 "$bin" add-account "$HOME/.mailman/yahoo.sqlite3" yahoo me@yahoo.com
 ```
+
+### Sync and read a registered mailbox
+
+Use the database path you registered. Running sync with a fresh path creates a local fixture mailbox. The following example uses the iCloud profile.
+
+```sh
+bin=target/debug/mailman-cli
+db="$HOME/.mailman/icloud.sqlite3"
+"$bin" sync "$db"
+"$bin" list "$db"
+"$bin" list "$db" INBOX
+"$bin" search "$db" "meeting notes"
+```
+
+Enter the app-specific password at the hidden prompt on the first sync. After a successful remote fetch, the CLI saves it in macOS Keychain. Subsequent syncs reuse it. macOS may request permission to access the item. If lookup fails, the CLI prompts for this sync only and skips saving. Databases with the same provider and username share the credential. Mail remains in the local SQLite database.
+
+To replace a password, run `"$bin" forget-password "$db"` and sync again. Forgetting removes the local Keychain entry and leaves messages intact. It does not revoke the password with the provider. Other platforms continue to prompt on each remote sync.
 
 ### Send plain text
 
@@ -85,7 +101,13 @@ Sync requests headers, MIME structure and readable text sections. It skips named
 
 The CLI checks folder UID validity and refuses to overwrite existing files. Downloads are decoded in memory. Sending attachments is outside the current CLI.
 
-### Sync a disposable mailbox
+## Local HTTPS server
+
+The server runs on `127.0.0.1`. It uses the same mailbox databases as the CLI and keeps its own encrypted credential vault. The CLI uses macOS Keychain. Cached email remains in ordinary SQLite files, so keep mailbox databases outside the repository.
+
+Follow the [server guide](crates/server/README.md) for prerequisites, device tokens, certificate setup, periodic sync and the endpoint reference. The disposable localhost test uses temporary accounts and sends no real mail.
+
+## Optional Dovecot test
 
 With Docker running, start Dovecot in one terminal. The test configuration allows a disposable login on the Mac’s loopback interface.
 
@@ -145,12 +167,12 @@ The default view prints headers and plain text. The `--html` option prints the s
 | --- | --- |
 | [crates/sync-core](crates/sync-core/) | IMAP sessions, incremental sync, message decoding, SQLite storage, and search |
 | [crates/cli](crates/cli/) | Command parsing and terminal output |
-| [crates/server](crates/server/) | Placeholder for the hosted API |
+| [crates/server](crates/server/) | Local HTTPS server and [test instructions](crates/server/README.md) |
 | [fixtures](fixtures/) | Local mail fixtures, Dovecot configuration, and standalone IMAP check |
 
 ## Development checks
 
-Workspace tests use Python 3 and OpenSSL 3 for MIME and local TLS fixtures. They run without a live mailbox.
+Workspace tests use Python 3.11+, Uvicorn with h11, libsodium and OpenSSL 3. See [server setup](crates/server/README.md) for prerequisites. They run without a live mailbox.
 
 ```sh
 cargo fmt --all -- --check
