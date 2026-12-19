@@ -17,7 +17,7 @@ If needed, install libsodium with `brew install libsodium` and Uvicorn with `pyt
 
 ## Local mailbox setup
 
-These examples use an existing iCloud CLI database. Registration adds tables and triggers for change tracking. Stop concurrent CLI syncs while registering. Run setup once per account. For a provider that needs a manual Sent copy, pass the verified folder name to `register` using `--sent-folder`.
+These examples use an existing iCloud CLI database. Registration adds tables and triggers for change tracking. Stop concurrent CLI syncs while registering. Run setup once per account. iCloud defaults to `Sent Messages`. To override it or enable filing on another provider, pass the folder name to `register` using `--sent-folder`.
 
 ```sh
 umask 077

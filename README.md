@@ -8,7 +8,7 @@ The CLI and [local HTTPS API](crates/server/README.md) are available for develop
 
 | Area | Verified | Remaining live checks |
 | --- | --- | --- |
-| iCloud | Sync, reading, search and Keychain reuse | SMTP delivery, Sent copies and attachment downloads |
+| iCloud | Sync, reading, search, Keychain reuse, Gmail delivery, Sent filing and attachment integrity | Yahoo delivery remains unconfirmed |
 | Personal-domain mail | Custom host registration and account isolation with fixtures | Provider login, sending and cross-account search |
 | Yahoo | Provider settings implemented | Optional when an app password is available |
 | Local API | HTTPS over paired sockets, paging, device revocation, sync and restart with fixtures | Localhost listener and live iCloud requests |
@@ -88,7 +88,9 @@ printf '%s\n' 'A test from TheMailMan.' | "$bin" send "$db" \
   --from me@icloud.com --to recipient@example.org --subject 'MailMan test'
 ```
 
-SMTP acceptance does not guarantee delivery. Check the recipient and Sent folder. By default the provider handles filing. If it does not keep a copy, add `--sent-folder "Sent Messages"` with the actual IMAP folder name on future sends. This appends the same message once. If filing fails after acceptance, check the mailbox before taking further action. Resending can duplicate delivery.
+The CLI prints the Message-ID, final SMTP DATA status, recognized queue ID when available, and QUIT status. A DATA response of 250 confirms server acceptance. Verify delivery separately in the recipient mailbox.
+
+For iCloud the CLI checks `Sent Messages` for that Message-ID and appends the exact submitted message if absent. Use `--sent-folder "Folder Name"` to override the folder or enable filing for other providers. A delayed provider copy can still cause a duplicate. If filing or QUIT fails after acceptance, check the mailbox before sending anything else.
 
 ### Download a received attachment
 
